@@ -1,0 +1,6 @@
+{
+  "name": "@nocket/web",
+  "private": true,
+  "type": "module",
+  "license": "MIT OR Apache-2.0"
+}

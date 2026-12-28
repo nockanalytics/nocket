@@ -1,0 +1,224 @@
+name: release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v[0-9]*.[0-9]*.[0-9]*'
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install system protoc and python3-yaml
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler python3-yaml
+
+      - name: Resolve and validate release tag against Cargo.toml
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG=$(python3 scripts/package_release.py resolve-tag --tag "$REF_NAME")
+          else
+            TAG=$(python3 scripts/package_release.py resolve-tag)
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Test release packager and matrix pin
+        run: python3 -m unittest scripts/test_package_release.py
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain && rustc --version && cargo --version
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (default features)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Clippy (nocket-proto native-tonic)
+        run: cargo clippy -p nocket-proto --features native-tonic --all-targets --locked -- -D warnings
+
+      - name: Test (default features)
+        run: cargo test --workspace --locked
+
+      - name: Test (nocket-proto native-tonic)
+        run: cargo test -p nocket-proto --features native-tonic --locked
+
+      - name: Build wasm32-unknown-unknown (debug and release)
+        run: |
+          cargo build --target wasm32-unknown-unknown -p nocket-pow -p nocket-proto -p nocket-core --locked
+          cargo build --release --target wasm32-unknown-unknown -p nocket-pow -p nocket-proto -p nocket-core --locked
+
+  build:
+    needs: [verify]
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-14
+            cross: false
+          - target: x86_64-apple-darwin
+            os: macos-14
+            cross: true
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            cross: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install system protoc (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      - name: Install system protoc (macOS)
+        if: runner.os == 'macOS'
+        run: brew install protobuf
+
+      - name: Install toolchain from rust-toolchain.toml
+        env:
+          TARGET: ${{ matrix.target }}
+          CROSS: ${{ matrix.cross }}
+        run: |
+          rustup show active-toolchain
+          if [ "$CROSS" = "true" ]; then
+            rustup target add "$TARGET"
+          fi
+          rustc --version
+          cargo --version
+
+      - name: Build deterministic release binary
+        env:
+          TARGET: ${{ matrix.target }}
+          CROSS: ${{ matrix.cross }}
+          RUNNER_OS_NAME: ${{ runner.os }}
+        run: |
+          CARGO_HOME_EFF="${CARGO_HOME:-$HOME/.cargo}"
+          RUSTUP_HOME_EFF="${RUSTUP_HOME:-$HOME/.rustup}"
+          export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/build --remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=${RUSTUP_HOME_EFF}=/rustup"
+          if [ "$RUNNER_OS_NAME" = "macOS" ]; then
+            export MACOSX_DEPLOYMENT_TARGET="12.0"
+          fi
+          cargo build --release --locked --target "$TARGET" -p nocket-proxy
+          if [ "$CROSS" = "false" ]; then
+            "./target/${TARGET}/release/nocket" --version
+          fi
+
+      - name: Package reproducible tarball
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          python3 scripts/package_release.py package \
+            --tag "$RELEASE_TAG" \
+            --target "$TARGET" \
+            --binary "target/${TARGET}/release/nocket" \
+            --out-dir dist \
+            --source-date-epoch "$SOURCE_DATE_EPOCH"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/nocket-*.tar.gz
+          if-no-files-found: error
+
+  verify-checksums:
+    needs: [verify, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate and verify exact-set SHA256SUMS.txt
+        env:
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          python3 scripts/package_release.py checksums --tag "$RELEASE_TAG" --dist-dir dist
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-checksums
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish:
+    needs: [verify, verify-checksums]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+
+      - name: Verify checksums and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          mapfile -t ASSETS < <(awk '{print "dist/" $2}' dist/SHA256SUMS.txt)
+          if [ "${#ASSETS[@]}" -ne 3 ]; then
+            echo "error: expected 3 release archives in SHA256SUMS.txt, got ${#ASSETS[@]}" >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" \
+            "${ASSETS[@]}" \
+            dist/SHA256SUMS.txt \
+            --title "Nocket ${RELEASE_TAG}" \
+            --generate-notes \
+            --verify-tag

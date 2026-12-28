@@ -1,0 +1,32 @@
+[package]
+name = "nocket-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nocket-core = { path = "../nocket-core" }
+wasm-bindgen = { workspace = true }
+
+[dev-dependencies]
+nocket-pow = { path = "../nocket-pow" }
+
+# `#[wasm_bindgen]` expands `#[allow(unsafe_code)] extern "C"` shims that Rust refuses under
+# crate-wide `forbid(unsafe_code)`. `lib.rs` therefore uses `deny(unsafe_code)` (zero hand-written
+# `unsafe`) and enforces `#[forbid(unsafe_code)] mod vane;` over 100% of the business logic.
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+unwrap_or_default = "deny"

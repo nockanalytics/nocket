@@ -1,0 +1,28 @@
+[package]
+name = "nocket-pow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bincode = { workspace = true }
+blake3 = { workspace = true }
+p3-air = { workspace = true }
+p3-batch-stark = { workspace = true }
+p3-circuit = { workspace = true }
+p3-circuit-prover = { workspace = true }
+p3-dft = { workspace = true }
+p3-field = { workspace = true }
+p3-goldilocks = { workspace = true }
+p3-lookup = { workspace = true }
+p3-matrix = { workspace = true }
+p3-maybe-rayon = { workspace = true }
+p3-tip5-circuit-air = { workspace = true }
+p3-uni-stark = { workspace = true }
+postcard = { workspace = true }
+serde = { workspace = true }
+sha2 = { workspace = true }
+
+[lints]
+workspace = true

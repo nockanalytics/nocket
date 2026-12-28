@@ -1,0 +1,194 @@
+name: ci
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install system protoc and python3-yaml
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler python3-yaml
+
+      - name: Test release & web-bundle packagers and nocket-web pure molds
+        run: |
+          python3 -m unittest scripts/test_package_release.py
+          python3 -m unittest scripts/test_package_web_bundle.py
+          node --test packages/nocket-web/tests/packs.test.mjs
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain && rustc --version && cargo --version
+
+      - name: Cache Cargo dependencies and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-lint-v1-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-lint-v1-
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (default features)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Clippy (nocket-proto native-tonic)
+        run: cargo clippy -p nocket-proto --features native-tonic --all-targets --locked -- -D warnings
+
+      - name: Test (nocket-proto default and native-tonic, nocket-wasm native)
+        run: |
+          cargo test -p nocket-proto --locked
+          cargo test -p nocket-proto --features native-tonic --locked
+          cargo test -p nocket-wasm --locked
+
+      - name: Build wasm32-unknown-unknown (wasm-clean crates)
+        run: cargo build --target wasm32-unknown-unknown -p nocket-pow -p nocket-proto -p nocket-core -p nocket-wasm --locked
+
+  test-crate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: [nocket-pow, nocket-core, nocket-proxy]
+    env:
+      # Portable AVX2+BMI2+FMA baseline supported by all ubuntu-24.04 runners (avoids SIGILL when
+      # actions/cache restores target/ compiled on an AVX-512 runner onto an AVX2-only runner).
+      RUSTFLAGS: "-C target-cpu=x86-64-v3"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install system protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain && rustc --version && cargo --version
+
+      - name: Cache Cargo dependencies and target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-test-${{ matrix.crate }}-v2-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-test-${{ matrix.crate }}-v2-
+
+      - name: Test ${{ matrix.crate }}
+        run: cargo test -p ${{ matrix.crate }} --locked
+
+  test-wasm-v8:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install system protoc
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends protobuf-compiler
+
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup show active-toolchain && rustc --version && cargo --version
+
+      - name: Cache Cargo dependencies, target, and wasm-bindgen-cli
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            ~/.cache/wasm-bindgen/
+            target/
+          key: ${{ runner.os }}-wasm-v8-v2-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', 'Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-wasm-v8-v2-
+
+      - name: Install SHA-256 verified wasm-bindgen-cli 0.2.131
+        run: |
+          set -euo pipefail
+          BIN_DIR="$HOME/.cache/wasm-bindgen/0.2.131"
+          BIN="$BIN_DIR/wasm-bindgen"
+          if [ ! -x "$BIN" ]; then
+            mkdir -p "$BIN_DIR"
+            TMP_DIR="$(mktemp -d)"
+            trap 'rm -rf "$TMP_DIR"' EXIT
+            TARBALL="$TMP_DIR/wasm-bindgen-0.2.131-x86_64-unknown-linux-musl.tar.gz"
+            curl --proto '=https' --tlsv1.2 -fsSL \
+              "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.131/wasm-bindgen-0.2.131-x86_64-unknown-linux-musl.tar.gz" \
+              -o "$TARBALL"
+            echo "98086fb6ceb07d67906c476c7d1ea86fa1a0c6b8ccf5d1023acdaf7088fec862  $TARBALL" | sha256sum -c -
+            tar --no-same-owner --no-same-permissions -xzf "$TARBALL" -C "$TMP_DIR"
+            install -m 0755 "$TMP_DIR/wasm-bindgen-0.2.131-x86_64-unknown-linux-musl/wasm-bindgen" "$BIN"
+          fi
+          VERSION="$("$BIN" --version)"
+          test "$VERSION" = "wasm-bindgen 0.2.131"
+          echo "$BIN_DIR" >> "$GITHUB_PATH"
+
+      - name: Verify live mainnet dual-puzzle blocks inside wasm32-unknown-unknown (V8)
+        run: |
+          cargo build --release --target wasm32-unknown-unknown -p nocket-pow --example wasm_verify_harness --locked
+          node crates/nocket-pow/tests/wasm_verify.mjs target/wasm32-unknown-unknown/release/examples/wasm_verify_harness.wasm
+
+      - name: Verify nocket-wasm V8 gate, nocket-web sync tests, deterministic web bundle, and headless Chrome E2E
+        run: |
+          set -euo pipefail
+          CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser)"
+          test -x "$CHROME_BIN"
+          cargo build --release --target wasm32-unknown-unknown -p nocket-wasm --locked
+          wasm-bindgen --target nodejs --out-dir target/wasm-bindgen-nodejs target/wasm32-unknown-unknown/release/nocket_wasm.wasm
+          PACKS_TMPDIR="$(mktemp -d)"
+          BUNDLE_TMPDIR="$(mktemp -d)"
+          trap 'rm -rf "$PACKS_TMPDIR" "$BUNDLE_TMPDIR"' EXIT
+          cargo run -p nocket-wasm --example emit_test_packs --locked -- "$PACKS_TMPDIR"
+          node crates/nocket-wasm/tests/wasm_bindgen_v8.mjs target/wasm-bindgen-nodejs "$PACKS_TMPDIR"
+          NOCKET_WASM_NODEJS_DIR=target/wasm-bindgen-nodejs NOCKET_TEST_PACKS_DIR="$PACKS_TMPDIR" \
+            node --test packages/nocket-web/tests/sync.test.mjs
+          python3 scripts/package_web_bundle.py build \
+            --wasm target/wasm32-unknown-unknown/release/nocket_wasm.wasm \
+            --wasm-bindgen "$(command -v wasm-bindgen)" \
+            --out "$BUNDLE_TMPDIR"
+          python3 scripts/package_web_bundle.py verify --bundle-dir "$BUNDLE_TMPDIR"
+          node packages/nocket-web/tests/chromium_e2e.mjs "$BUNDLE_TMPDIR" "$PACKS_TMPDIR" "$CHROME_BIN"
