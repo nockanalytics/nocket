@@ -499,3 +499,122 @@ async fn live_mainnet_coinbase_v1_first_name_matches_live_utxo_set_within_timelo
         );
     }
 }
+
+/// Live mainnet CLI subprocess smoke test: runs `nocket build-filters --from 206291 --to 206293`
+/// against default 2-of-2 public mainnet RPCs, verifies byte-identical `--json` round-trip via
+/// offline `nocket verify-filters`, and confirms the built filters match `#206,291..=#206,293`.
+#[test]
+#[ignore = "requires live internet access to mainnet gRPC endpoints"]
+fn live_mainnet_cli_build_and_verify_filters_206291_to_206293() {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let work_dir = std::env::temp_dir().join(format!(
+        "nocket_live_cli_filters_{}_{nonce}",
+        std::process::id()
+    ));
+    must(std::fs::create_dir_all(&work_dir), "create work_dir");
+    let out = work_dir.join("206291-206293.ngf1");
+    let bin = env!("CARGO_BIN_EXE_nocket");
+    let prev_hex = FilterHeader([0x11; 32]).to_hex();
+
+    let build_res = must(
+        std::process::Command::new(bin)
+            .args([
+                "build-filters",
+                "--from",
+                "206291",
+                "--to",
+                "206293",
+                "--prev-header",
+                &prev_hex,
+                "--out",
+            ])
+            .arg(&out)
+            .arg("--json")
+            .output(),
+        "run live nocket build-filters",
+    );
+    assert_eq!(
+        build_res.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&build_res.stderr)
+    );
+    let build_json = String::from_utf8_lossy(&build_res.stdout).trim().to_owned();
+    let marker = "\"end_filter_header\":\"";
+    let start = match build_json.find(marker) {
+        Some(i) => i + marker.len(),
+        None => panic!("missing end_filter_header in {build_json}"),
+    };
+    let end_hex = &build_json[start..start + 64];
+
+    let verify_res = must(
+        std::process::Command::new(bin)
+            .args([
+                "verify-filters",
+                "--prev-header",
+                &prev_hex,
+                "--expected-end-header",
+                end_hex,
+                "--expected-first-height",
+                "206291",
+                "--expected-last-height",
+                "206293",
+                "--json",
+            ])
+            .arg(&out)
+            .output(),
+        "run offline nocket verify-filters on live batch",
+    );
+    assert_eq!(
+        verify_res.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&verify_res.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&verify_res.stdout).trim(),
+        build_json
+    );
+
+    // Independent ground truth (not self-referential): verify the written `.ngf1` file against
+    // locally STARK-verified headers (`#206,291..=#206,293`) and the derived protocol-fund note.
+    let expected_headers = [
+        must(verify_page(MAINNET_206291_AIPOW), "verify_page #206,291"),
+        must(verify_page(MAINNET_206292_ZKPOW), "verify_page #206,292"),
+        must(verify_page(MAINNET_206293_AIPOW), "verify_page #206,293"),
+    ];
+    let raw_ngf1 = must(std::fs::read(&out), "read built 206291-206293.ngf1");
+    let decoded = must(decode_filter_batch(&raw_ngf1), "decode built live NGF1");
+    assert_eq!(decoded.len(), 3);
+    for (filter, hdr) in decoded.iter().zip(expected_headers.iter()) {
+        assert_eq!(filter.height(), hdr.height());
+        assert_eq!(filter.block_id(), hdr.block_id());
+    }
+    // #206,291 carries 2 coinbase entries + 2 real transactions (must have >= 4 distinct elements).
+    assert!(
+        decoded[0].element_count() >= 4,
+        "expected >= 4 elements in live #206,291 filter, got {}",
+        decoded[0].element_count()
+    );
+    let protocol_fund_pkh = must(
+        Digest::from_base58(PROTOCOL_FUND_ADDRESS_B58),
+        "protocol fund pkh",
+    );
+    let fund_first_name = must(
+        coinbase_v1_first_name(protocol_fund_pkh),
+        "protocol fund first_name",
+    );
+    assert_eq!(
+        decoded[0].matches_any(&[Identity::FirstName(fund_first_name)]),
+        Ok(true)
+    );
+    assert_eq!(
+        decoded[0].matches_any(&[Identity::FirstName(protocol_fund_pkh)]),
+        Ok(false)
+    );
+
+    let _ = std::fs::remove_dir_all(&work_dir);
+}
