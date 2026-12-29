@@ -25,6 +25,16 @@ use crate::zkpow::verify::verify_zk_stark;
 
 /// Maximum canonical base58 length of a 5-belt Tip5 digest (`P^5 - 1 < 2^320 < 58^55`).
 pub const MAX_BASE58_LEN: usize = 55;
+/// Maximum transaction IDs allowed in a single block (`tx_ids` treap).
+pub const MAX_TXS_PER_BLOCK: usize = 10_000;
+/// Maximum recipient entries allowed in a single v1 coinbase split (`coinbase` treap).
+pub const MAX_COINBASE_ENTRIES: usize = 1_024;
+/// Relative timelock minimum (in blocks) placed on every v1 coinbase note (`tx-engine-0.hoon:70`).
+const COINBASE_TIMELOCK_MIN: u64 = 100;
+/// ASCII Hoon `@tas` atom `%pkh` (`"pkh"` little-endian).
+const TAS_PKH: u64 = 0x0068_6b70;
+/// ASCII Hoon `@tas` atom `%tim` (`"tim"` little-endian).
+const TAS_TIM: u64 = 0x006d_6974;
 
 const BASE58_ALPHABET: &[u8; 58] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
 
@@ -616,6 +626,237 @@ pub(crate) fn decode_digest_noun(noun: &Noun) -> Result<Digest, VerifyError> {
     ])
 }
 
+/// Hash a single based `u64` atom matching `hash_noun_varlen(&Noun::from_u64(v))` with zero
+/// heap allocation (`leaves = [v]`, `dyck = []` -> `[1, v]`).
+fn hash_atom_u64(v: u64) -> Result<[u64; DIGEST_LENGTH], VerifyError> {
+    ensure_based(v)?;
+    hash_belts_slice(&[1, v])
+}
+
+/// Hash a 5-belt digest noun `[b0 [b1 [b2 [b3 b4]]]]` matching `tip` (`zoon.hoon:675-678`)
+/// with zero heap allocation (`leaves = [b0..b4]`, `dyck = [0, 1, 0, 1, 0, 1, 0, 1]`).
+fn tip_digest(d: Digest) -> Result<[u64; DIGEST_LENGTH], VerifyError> {
+    let b = d.belts();
+    hash_belts_slice(&[5, b[0], b[1], b[2], b[3], b[4], 0, 1, 0, 1, 0, 1, 0, 1])
+}
+
+/// Reverse-belt comparison matching `lth-tip` (`zoon.hoon:686-690`):
+/// `digest_to_atom(a) < digest_to_atom(b)` because every belt is strictly `< GOLDILOCKS_P`.
+fn cmp_tip_atom(a: &[u64; DIGEST_LENGTH], b: &[u64; DIGEST_LENGTH]) -> core::cmp::Ordering {
+    for i in (0..DIGEST_LENGTH).rev() {
+        let ord = a[i].cmp(&b[i]);
+        if ord != core::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    core::cmp::Ordering::Equal
+}
+
+/// Strict total order matching `gor-tip` (`zoon.hoon:654-661`) on 5-belt digests:
+/// ascending `lth-tip(tip(a), tip(b))`, tie-breaking on forward belt order `dor-tip(a, b)`.
+fn cmp_gor_tip(
+    a_key: Digest,
+    a_tip: &[u64; DIGEST_LENGTH],
+    b_key: Digest,
+    b_tip: &[u64; DIGEST_LENGTH],
+) -> core::cmp::Ordering {
+    cmp_tip_atom(a_tip, b_tip).then_with(|| a_key.belts().cmp(&b_key.belts()))
+}
+
+/// Strict total order matching `mor-tip` (`zoon.hoon:666-673`) on 5-belt digests:
+/// ascending `lth-tip(double_tip(a), double_tip(b))`, tie-breaking on forward belt order `dor-tip`.
+fn cmp_mor_tip(
+    a_key: Digest,
+    a_double_tip: &[u64; DIGEST_LENGTH],
+    b_key: Digest,
+    b_double_tip: &[u64; DIGEST_LENGTH],
+) -> core::cmp::Ordering {
+    cmp_tip_atom(a_double_tip, b_double_tip).then_with(|| a_key.belts().cmp(&b_key.belts()))
+}
+
+struct ZTreapNode {
+    key: Digest,
+    tip: [u64; DIGEST_LENGTH],
+    double_tip: [u64; DIGEST_LENGTH],
+    entry_hash: [u64; DIGEST_LENGTH],
+    left: Option<usize>,
+    right: Option<usize>,
+}
+
+/// Compute the canonical Hoon `(z-set Digest)` / `(z-map Digest V)` Tip5 root without recursion
+/// or `Rc<Noun>` allocations (`zoon.hoon:197-218, 466-485, 654-690`).
+///
+/// Sorts entries by `gor-tip`, rejects duplicate keys, builds the unique canonical treap in
+/// `O(N)` via a monotonic stack on `mor-tip`, and hashes post-order iteratively.
+fn compute_z_treap_root(
+    mut nodes: Vec<ZTreapNode>,
+    dup_err: &'static str,
+) -> Result<Digest, VerifyError> {
+    let empty_hash = hash_atom_u64(0)?;
+    if nodes.is_empty() {
+        return Digest::from_belts(empty_hash);
+    }
+
+    nodes.sort_unstable_by(|a, b| cmp_gor_tip(a.key, &a.tip, b.key, &b.tip));
+    if nodes.windows(2).any(|w| w[0].key == w[1].key) {
+        return Err(VerifyError::InvalidPageStructure(dup_err));
+    }
+
+    // Build the unique `apt` treap: in-order = ascending `gor-tip`, min-heap = ascending `mor-tip`.
+    let mut spine: Vec<usize> = Vec::with_capacity(nodes.len());
+    for i in 0..nodes.len() {
+        let mut last_popped: Option<usize> = None;
+        while let Some(&top) = spine.last() {
+            if cmp_mor_tip(
+                nodes[top].key,
+                &nodes[top].double_tip,
+                nodes[i].key,
+                &nodes[i].double_tip,
+            ) == core::cmp::Ordering::Less
+            {
+                break;
+            }
+            last_popped = spine.pop();
+        }
+        nodes[i].left = last_popped;
+        if let Some(&parent) = spine.last() {
+            nodes[parent].right = Some(i);
+        }
+        spine.push(i);
+    }
+
+    let root_idx = *spine
+        .first()
+        .ok_or(VerifyError::InvalidPageStructure("empty treap spine"))?;
+
+    enum HashStep {
+        Visit(Option<usize>),
+        Combine([u64; DIGEST_LENGTH]),
+    }
+
+    let mut stack: Vec<HashStep> = Vec::with_capacity(nodes.len().saturating_mul(2));
+    let mut out: Vec<[u64; DIGEST_LENGTH]> = Vec::with_capacity(nodes.len());
+    stack.push(HashStep::Visit(Some(root_idx)));
+
+    while let Some(step) = stack.pop() {
+        match step {
+            HashStep::Visit(None) => out.push(empty_hash),
+            HashStep::Visit(Some(idx)) => {
+                stack.push(HashStep::Combine(nodes[idx].entry_hash));
+                stack.push(HashStep::Visit(nodes[idx].right));
+                stack.push(HashStep::Visit(nodes[idx].left));
+            }
+            HashStep::Combine(entry_hash) => {
+                let r = out
+                    .pop()
+                    .ok_or(VerifyError::InvalidPageStructure("treap hash underflow"))?;
+                let l = out
+                    .pop()
+                    .ok_or(VerifyError::InvalidPageStructure("treap hash underflow"))?;
+                let children = hash_pair(l, r)?;
+                out.push(hash_pair(entry_hash, children)?);
+            }
+        }
+    }
+
+    let root = out
+        .pop()
+        .ok_or(VerifyError::InvalidPageStructure("empty treap hash result"))?;
+    Digest::from_belts(root)
+}
+
+/// Compute the canonical Tip5 `tx_ids_root` for a set of block transaction IDs, matching
+/// `hashable-tx-ids` (`tx-engine-1.hoon:292-298`) and [`Header::tx_ids_root`].
+///
+/// Refuses slices exceeding [`MAX_TXS_PER_BLOCK`] or containing duplicate transaction IDs.
+pub fn compute_tx_ids_root(tx_ids: &[Digest]) -> Result<Digest, VerifyError> {
+    if tx_ids.len() > MAX_TXS_PER_BLOCK {
+        return Err(VerifyError::InvalidPageStructure(
+            "tx_ids count exceeds MAX_TXS_PER_BLOCK",
+        ));
+    }
+    let mut nodes = Vec::with_capacity(tx_ids.len());
+    for &tx_id in tx_ids {
+        let tip = tip_digest(tx_id)?;
+        let double_tip = hash_pair(tip, tip)?;
+        nodes.push(ZTreapNode {
+            key: tx_id,
+            tip,
+            double_tip,
+            entry_hash: tx_id.belts(),
+            left: None,
+            right: None,
+        });
+    }
+    compute_z_treap_root(nodes, "duplicate tx_id in tx_ids")
+}
+
+/// Compute the canonical Tip5 `coinbase_root` for a v1 coinbase split `(recipient_hash, coins)`,
+/// matching `hashable:coinbase-split` (`tx-engine-1.hoon:945-956`) and [`Header::coinbase_root`].
+///
+/// Refuses slices exceeding [`MAX_COINBASE_ENTRIES`], duplicate recipient hashes, or any
+/// `coins >= GOLDILOCKS_P`.
+pub fn compute_coinbase_v1_root(entries: &[(Digest, u64)]) -> Result<Digest, VerifyError> {
+    if entries.len() > MAX_COINBASE_ENTRIES {
+        return Err(VerifyError::InvalidPageStructure(
+            "coinbase entries exceed MAX_COINBASE_ENTRIES",
+        ));
+    }
+    let mut nodes = Vec::with_capacity(entries.len());
+    for &(recipient_hash, coins) in entries {
+        let coins_digest = hash_atom_u64(coins)?;
+        let entry_hash = hash_pair(recipient_hash.belts(), coins_digest)?;
+        let tip = tip_digest(recipient_hash)?;
+        let double_tip = hash_pair(tip, tip)?;
+        nodes.push(ZTreapNode {
+            key: recipient_hash,
+            tip,
+            double_tip,
+            entry_hash,
+            left: None,
+            right: None,
+        });
+    }
+    compute_z_treap_root(nodes, "duplicate recipient_hash in coinbase_v1")
+}
+
+/// Derive the canonical on-chain note `first_name` (`name.first`) minted for a v1 coinbase
+/// recipient key (`recipient_hash` in `CoinbaseSplit::V1`), matching `first-name:v1:coinbase`
+/// (`tx-engine.hoon:260-273`, `tx-engine-1.hoon:146-168`):
+///
+/// ```text
+/// note_lock = ~[[%pkh m=1 {recipient_hash}] [%tim rel=[min=~100 max=~] abs=[~ ~]]]
+/// first_name = first:nname(hash:lock(note_lock))
+/// ```
+pub fn coinbase_v1_first_name(recipient_hash: Digest) -> Result<Digest, VerifyError> {
+    let h_null = hash_atom_u64(0)?;
+    let h_one = hash_atom_u64(1)?;
+    let h_pkh_tag = hash_atom_u64(TAS_PKH)?;
+    let h_tim_tag = hash_atom_u64(TAS_TIM)?;
+    let h_tim_min = hash_atom_u64(COINBASE_TIMELOCK_MIN)?;
+
+    // Singleton z-set `{recipient_hash}` -> `[hash+recipient_hash [leaf+~ leaf+~]]`.
+    let empty_children = hash_pair(h_null, h_null)?;
+    let pkh_set = hash_pair(recipient_hash.belts(), empty_children)?;
+    let pkh_body = hash_pair(h_one, pkh_set)?;
+    let pkh_lp = hash_pair(h_pkh_tag, pkh_body)?;
+
+    // `[%tim [rel=[min=[~ 100] max=~] abs=[min=~ max=~]]]` (`tx-engine-1.hoon:2237-2243`).
+    let tim_rel_min = hash_pair(h_null, h_tim_min)?;
+    let tim_rel = hash_pair(tim_rel_min, h_null)?;
+    let tim_abs = hash_pair(h_null, h_null)?;
+    let tim_body = hash_pair(tim_rel, tim_abs)?;
+    let tim_lp = hash_pair(h_tim_tag, tim_body)?;
+
+    // Single-condition lock: `[pkh_lp [tim_lp leaf+~]]`.
+    let lock_tail = hash_pair(tim_lp, h_null)?;
+    let lock_root = hash_pair(pkh_lp, lock_tail)?;
+
+    // `first:nname(lock_root) = hash-hashable([leaf+%& hash+lock_root])` where `%& == 0`.
+    let first_name = hash_pair(h_null, lock_root)?;
+    Digest::from_belts(first_name)
+}
+
 #[cfg(test)]
 mod base58_tests {
     use alloc::string::String;
@@ -695,6 +936,203 @@ mod base58_tests {
         assert_eq!(
             Digest::from_base58(&overflow),
             Err(VerifyError::InvalidBase58Digest)
+        );
+    }
+
+    #[test]
+    fn coinbase_v1_first_name_matches_hoon_mainnet_protocol_fund_golden_vector() {
+        // Exact consensus-pinned mainnet constants from `tx-engine-1.hoon:146-168`.
+        let protocol_fund_address =
+            match Digest::from_base58("9EhcJiGhAPcWLYrR9DL4ZPjU2Z9XT6FT2ZFkEEwmSQv7ES2TMC7p6Up") {
+                Ok(d) => d,
+                Err(e) => panic!("protocol_fund_address decode: {e}"),
+            };
+        let expected_fund_first_name =
+            match Digest::from_base58("8TvVfU7sbFoY8qV53ffUdBag7Kcqw8LXjsnYgY71nQ1biWE6giRYzkn") {
+                Ok(d) => d,
+                Err(e) => panic!("fund_note_firstname decode: {e}"),
+            };
+        let computed = super::coinbase_v1_first_name(protocol_fund_address);
+        assert_eq!(computed, Ok(expected_fund_first_name));
+    }
+
+    #[test]
+    fn compute_tx_ids_and_coinbase_v1_roots_match_hoon_treap_and_live_mainnet_pages() {
+        use alloc::vec;
+        use alloc::vec::Vec;
+
+        use crate::jam::{cue_bounded, JamLimits, Noun};
+
+        fn d(seed: u64) -> Digest {
+            match Digest::from_belts([seed, seed + 1, seed + 2, seed + 3, seed + 4]) {
+                Ok(v) => v,
+                Err(e) => panic!("digest {seed}: {e}"),
+            }
+        }
+
+        // Empty set / map must equal `hash_noun_varlen(0)`.
+        let empty_noun_hash = match super::hash_tx_ids_noun(&Noun::zero()) {
+            Ok(h) => h,
+            Err(e) => panic!("empty tx_ids noun hash: {e}"),
+        };
+        assert_eq!(super::compute_tx_ids_root(&[]), Ok(empty_noun_hash));
+        assert_eq!(super::compute_coinbase_v1_root(&[]), Ok(empty_noun_hash));
+
+        // Duplicate keys and out-of-field coins must be rejected fail-closed.
+        assert!(matches!(
+            super::compute_tx_ids_root(&[d(7), d(7)]),
+            Err(VerifyError::InvalidPageStructure(_))
+        ));
+        assert!(matches!(
+            super::compute_coinbase_v1_root(&[(d(7), 100), (d(7), 200)]),
+            Err(VerifyError::InvalidPageStructure(_))
+        ));
+        assert_eq!(
+            super::compute_coinbase_v1_root(&[(d(7), GOLDILOCKS_P)]),
+            Err(VerifyError::BeltOutOfField(GOLDILOCKS_P))
+        );
+
+        // Permutation invariance across 6 distinct digests (canonical treap shape is order-independent).
+        let ids = [d(11), d(22), d(33), d(44), d(55), d(66)];
+        let root_fwd = match super::compute_tx_ids_root(&ids) {
+            Ok(r) => r,
+            Err(e) => panic!("fwd tx_ids root: {e}"),
+        };
+        let rev_ids = [d(66), d(55), d(44), d(33), d(22), d(11)];
+        let shuf_ids = [d(33), d(11), d(66), d(22), d(55), d(44)];
+        assert_eq!(super::compute_tx_ids_root(&rev_ids), Ok(root_fwd));
+        assert_eq!(super::compute_tx_ids_root(&shuf_ids), Ok(root_fwd));
+
+        let cb_fwd = [(d(11), 100u64), (d(22), 250), (d(33), 500), (d(44), 900)];
+        let cb_shuf = [(d(33), 500u64), (d(11), 100), (d(44), 900), (d(22), 250)];
+        let cb_root = match super::compute_coinbase_v1_root(&cb_fwd) {
+            Ok(r) => r,
+            Err(e) => panic!("cb root: {e}"),
+        };
+        assert_eq!(super::compute_coinbase_v1_root(&cb_shuf), Ok(cb_root));
+
+        // Live mainnet page parity: cue all 6 jammed v1 mainnet pages (`#147,499`, `#205,500`,
+        // `#205,501`, `#206,291`, `#206,292`, `#206,293`), walk their raw Hoon `(z-set tx-id)`
+        // and `(z-map hash coins)` nouns, and assert `compute_tx_ids_root` and
+        // `compute_coinbase_v1_root` match `hash_tx_ids_noun` / `hash_coinbase_v1_noun` bit-for-bit.
+        let mut max_cb_entries = 0usize;
+        let mut max_tx_entries = 0usize;
+        for page_bytes in [
+            include_bytes!("../tests/fixtures/mainnet_zkpow_147499.jam").as_slice(),
+            include_bytes!("../tests/fixtures/mainnet_aipow_205500.jam").as_slice(),
+            include_bytes!("../tests/fixtures/mainnet_aipow_205501.jam").as_slice(),
+            include_bytes!("../tests/fixtures/mainnet_aipow_206291.jam").as_slice(),
+            include_bytes!("../tests/fixtures/mainnet_zkpow_206292.jam").as_slice(),
+            include_bytes!("../tests/fixtures/mainnet_aipow_206293.jam").as_slice(),
+        ] {
+            let root = match cue_bounded(page_bytes, JamLimits::CONSENSUS) {
+                Ok(n) => n,
+                Err(e) => panic!("cue page: {e}"),
+            };
+            // v1 page layout: [%1 [digest [pow [parent [tx_ids [coinbase ...]]]]]]
+            let (_ver, r0) = match root.as_cell() {
+                Some(c) => c,
+                None => panic!("page cell"),
+            };
+            let (_dig, r1) = match r0.as_cell() {
+                Some(c) => c,
+                None => panic!("r0 cell"),
+            };
+            let (_pow, r2) = match r1.as_cell() {
+                Some(c) => c,
+                None => panic!("r1 cell"),
+            };
+            let (_par, r3) = match r2.as_cell() {
+                Some(c) => c,
+                None => panic!("r2 cell"),
+            };
+            let (tx_ids_noun, r4) = match r3.as_cell() {
+                Some(c) => c,
+                None => panic!("r3 cell"),
+            };
+            let (cb_noun, _) = match r4.as_cell() {
+                Some(c) => c,
+                None => panic!("r4 cell"),
+            };
+
+            let mut tx_ids_flat: Vec<Digest> = Vec::new();
+            let mut tx_stack = vec![tx_ids_noun.as_ref()];
+            while let Some(n) = tx_stack.pop() {
+                if !n.is_zero() {
+                    let (val, ch) = match n.as_cell() {
+                        Some(c) => c,
+                        None => panic!("tx node"),
+                    };
+                    let (l, r) = match ch.as_cell() {
+                        Some(c) => c,
+                        None => panic!("tx children"),
+                    };
+                    let dig = match super::decode_digest_noun(val) {
+                        Ok(d) => d,
+                        Err(e) => panic!("tx digest: {e}"),
+                    };
+                    tx_ids_flat.push(dig);
+                    tx_stack.push(l);
+                    tx_stack.push(r);
+                }
+            }
+            let expected_tx_root = match super::hash_tx_ids_noun(tx_ids_noun) {
+                Ok(r) => r,
+                Err(e) => panic!("hash_tx_ids_noun: {e}"),
+            };
+            assert_eq!(
+                super::compute_tx_ids_root(&tx_ids_flat),
+                Ok(expected_tx_root)
+            );
+
+            // v1 coinbase noun is directly `(z-map hash coins)` (`pack.rs:91`).
+            let mut cb_flat: Vec<(Digest, u64)> = Vec::new();
+            let mut cb_stack = vec![cb_noun.as_ref()];
+            while let Some(n) = cb_stack.pop() {
+                if !n.is_zero() {
+                    let (kv, ch) = match n.as_cell() {
+                        Some(c) => c,
+                        None => panic!("cb node"),
+                    };
+                    let (k_n, v_n) = match kv.as_cell() {
+                        Some(c) => c,
+                        None => panic!("cb kv"),
+                    };
+                    let (l, r) = match ch.as_cell() {
+                        Some(c) => c,
+                        None => panic!("cb children"),
+                    };
+                    let k = match super::decode_digest_noun(k_n) {
+                        Ok(d) => d,
+                        Err(e) => panic!("cb key: {e}"),
+                    };
+                    let v = match v_n.as_u64() {
+                        Some(x) => x,
+                        None => panic!("cb coins u64"),
+                    };
+                    cb_flat.push((k, v));
+                    cb_stack.push(l);
+                    cb_stack.push(r);
+                }
+            }
+            let expected_cb_root = match super::hash_coinbase_v1_noun(cb_noun) {
+                Ok(r) => r,
+                Err(e) => panic!("hash_coinbase_v1_noun: {e}"),
+            };
+            max_tx_entries = max_tx_entries.max(tx_ids_flat.len());
+            max_cb_entries = max_cb_entries.max(cb_flat.len());
+            assert!(
+                !cb_flat.is_empty(),
+                "mainnet block must have coinbase entries"
+            );
+            assert_eq!(
+                super::compute_coinbase_v1_root(&cb_flat),
+                Ok(expected_cb_root)
+            );
+        }
+        assert!(
+            max_cb_entries >= 2,
+            "mainnet fixtures must exercise multi-node Hoon z-map treap ordering (max_cb={max_cb_entries}, max_tx={max_tx_entries})"
         );
     }
 }

@@ -29,7 +29,10 @@ pub use epoch::{
     PROOF_VERSION_1_START, PROOF_VERSION_2_START, PROOF_VERSION_3_START, ZK_POW_V5_PHASE,
 };
 pub use error::{PackError, VerifyError};
-pub use header::{Digest, Header, ProofKind, MAX_BASE58_LEN};
+pub use header::{
+    coinbase_v1_first_name, compute_coinbase_v1_root, compute_tx_ids_root, Digest, Header,
+    ProofKind, MAX_BASE58_LEN, MAX_COINBASE_ENTRIES, MAX_TXS_PER_BLOCK,
+};
 pub use pack::{
     concat_header_packs, encode_header_pack, extract_pow_artifact_jam, frame_single_entry_pack,
     pack_verified_pages, split_header_pack, verify_header_pack, verify_page, ConcatenatedPack,

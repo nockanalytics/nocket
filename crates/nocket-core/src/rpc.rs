@@ -48,12 +48,10 @@ pub const MAX_LOCK_PUBKEYS: usize = 64;
 
 /// Maximum blocks per `GetBlocks` page.
 pub const MAX_BLOCKS_PER_PAGE: usize = 1_000;
-/// Maximum transaction IDs on a single block (`BlockEntry` or `BlockDetails`).
-pub const MAX_TXS_PER_BLOCK: usize = 10_000;
+/// Single-owner block tx_ids and coinbase split limits shared with `nocket-pow`.
+pub use nocket_pow::{MAX_COINBASE_ENTRIES, MAX_TXS_PER_BLOCK};
 /// Cumulative maximum transaction IDs across all blocks in one `GetBlocks` page.
 pub const MAX_TOTAL_TX_IDS_PER_BLOCKS_PAGE: usize = 50_000;
-/// Maximum entries in a `CoinbaseSplit`.
-pub const MAX_COINBASE_ENTRIES: usize = 1_024;
 /// Maximum inputs or outputs on a single `TransactionDetails`.
 pub const MAX_TX_IO: usize = 4_096;
 /// Maximum byte length of `PageMsg.raw` or `PageMsg.decoded`.

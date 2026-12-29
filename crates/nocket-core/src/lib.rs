@@ -12,11 +12,13 @@
 extern crate alloc;
 
 pub mod filter;
+pub mod ledger;
 pub mod quorum;
 pub mod reducer;
 pub mod rpc;
 mod wire;
 
 pub use nocket_pow::{
-    BigNum, Digest, Header, ProofKind, Target, VerifyError, Work, MAX_BASE58_LEN,
+    coinbase_v1_first_name, compute_coinbase_v1_root, compute_tx_ids_root, BigNum, Digest, Header,
+    ProofKind, Target, VerifyError, Work, MAX_BASE58_LEN, MAX_COINBASE_ENTRIES, MAX_TXS_PER_BLOCK,
 };
