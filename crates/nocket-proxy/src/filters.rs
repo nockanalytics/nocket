@@ -16,9 +16,9 @@ use nocket_core::filter::{
 };
 use nocket_core::rpc::{BlockSelector, TxLookup};
 use nocket_core::Digest;
-use sha2::{Digest as _, Sha256};
 
 use crate::driver::{DriverError, VaneDriver};
+use crate::filter_mirror::Sha256Hex;
 
 /// Validated height range + anchor header for `nocket build-filters`.
 ///
@@ -492,9 +492,9 @@ pub fn encode_lower_hex(bytes: &[u8]) -> String {
     out
 }
 
-/// Lowercase 64-character SHA-256 hex digest helper.
+/// Lowercase 64-character SHA-256 hex digest helper (delegating to [`Sha256Hex`]).
 pub fn sha256_hex(bytes: &[u8]) -> String {
-    encode_lower_hex(&Sha256::digest(bytes))
+    Sha256Hex::of_bytes(bytes).to_hex()
 }
 
 #[cfg(test)]

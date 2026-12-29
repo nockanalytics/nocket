@@ -7,17 +7,14 @@
 //! - `3`: Hard protocol divergence across independent upstreams.
 //! - `4`: Quorum not met, unresolved skew, timeout, or PoW verification failure.
 
-use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
 use nocket_core::filter::MAX_FILTER_BATCH_BYTES;
+use nocket_core::ledger::BalanceStatus;
 use nocket_core::quorum::DEFAULT_MAX_HEIGHT_SKEW;
 use nocket_core::reducer::{
     concat_header_packs, pack_verified_pages, PackPagesError, PackedProofPack,
@@ -32,20 +29,21 @@ use nocket_proxy::config::{
     DEFAULT_MAX_SKEW_RETRIES, DEFAULT_RPC_TIMEOUT_SECS,
 };
 use nocket_proxy::driver::VaneDriver;
+use nocket_proxy::filter_mirror::DEFAULT_FILTER_MIRROR;
 use nocket_proxy::filters::{
-    build_filter_batch_from_driver, encode_lower_hex, sha256_hex, verify_filter_batch_bytes,
-    BuildFiltersPlan, VerifyFiltersPlan,
+    build_filter_batch_from_driver, sha256_hex, verify_filter_batch_bytes, BuildFiltersPlan,
+    VerifyFiltersPlan,
+};
+use nocket_proxy::fs_io::{
+    atomic_write_file, read_bounded_input_files, read_bounded_regular_file, validate_out_path,
+    FileReadError, MultiFileReadError, WriteMode, MAX_PACK_TOTAL_INPUT_BYTES,
+};
+use nocket_proxy::mirror_http::HyperMirrorClient;
+use nocket_proxy::scan::{
+    run_private_scan, CachePlan, ScanPlan, ScanReport, MAX_REPORTED_MATCHED_ITEMS,
 };
 use nocket_proxy::server::VerifyingProxyServer;
-use sha2::{Digest as _, Sha256};
 use tokio::net::TcpListener;
-
-/// Cumulative raw page input ceiling for `nocket pack` (`16 * MAX_PROOF_PACK_BYTES` = 64 MiB),
-/// bounding CLI memory while accommodating large-tx raw pages whose stripped `NPK1` fits in 4 MiB.
-const MAX_PACK_TOTAL_INPUT_BYTES: usize = 16 * MAX_PROOF_PACK_BYTES;
-const MAX_TEMP_CREATE_ATTEMPTS: u32 = 16;
-
-static TEMP_NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Parser)]
 #[command(
@@ -163,6 +161,34 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Privately scan `NGF1` compact block filters locally for watched v1 note first-names and
+    /// resolve hit blocks via `k-of-n` RPC quorum (`PRIV-01`: zero watched identities on wire).
+    Scan {
+        /// Base58 v1 note first-name digest to watch locally (repeatable).
+        #[arg(long = "first-name", required = true)]
+        first_names: Vec<String>,
+        /// Static `filters/v1/` mirror origin URL (`https://`, or loopback `http://` for dev).
+        #[arg(long = "filter-mirror", default_value = DEFAULT_FILTER_MIRROR)]
+        filter_mirror: String,
+        /// Optional expected epoch-aligned `head.first_height` pin.
+        #[arg(long = "expected-first-height")]
+        expected_first_height: Option<u64>,
+        /// Optional expected 64-lowercase-hex `head.tip_filter_header` pin.
+        #[arg(long = "expected-tip-filter-header")]
+        expected_tip_filter_header: Option<String>,
+        /// Optional local `NPK1` proof-pack file(s) for cryptographic PoW header & `tx_ids_root` binding.
+        #[arg(long = "proof-pack")]
+        proof_packs: Vec<PathBuf>,
+        /// Local disk cache directory for verified immutable epochs/index (default: XDG/HOME cache).
+        #[arg(long = "cache-dir", conflicts_with = "no_cache")]
+        cache_dir: Option<PathBuf>,
+        /// Disable local disk caching of immutable epochs and index manifests.
+        #[arg(long = "no-cache", conflicts_with = "cache_dir")]
+        no_cache: bool,
+        /// Emit canonical single-line JSON report to stdout.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a local loopback-only verifying gRPC proxy for `nockchain-wallet` and local clients.
     Serve {
         /// Loopback listen address (`127.0.0.1:<port>` or `[::1]:<port>`).
@@ -171,227 +197,25 @@ enum Command {
     },
 }
 
-#[derive(Debug, Eq, PartialEq)]
-enum PackReadError {
-    OpenFailed,
-    NotRegularFile,
-    TooLarge { max_bytes: usize },
-    ReadFailed,
+fn read_bounded_pack_file(path: &Path) -> Result<Vec<u8>, FileReadError> {
+    read_bounded_regular_file(path, MAX_PROOF_PACK_BYTES)
 }
 
-impl fmt::Display for PackReadError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::OpenFailed => write!(f, "failed to open input file"),
-            Self::NotRegularFile => write!(f, "input path must be a regular file"),
-            Self::TooLarge { max_bytes } => {
-                write!(f, "input file exceeds size limit ({max_bytes} bytes)")
-            }
-            Self::ReadFailed => write!(f, "failed reading input file"),
+fn fmt_pack_input_error(err: MultiFileReadError) -> String {
+    match err {
+        MultiFileReadError::EmptyInput => String::from("at least one page file is required"),
+        MultiFileReadError::TooManyInputs { max_count } => {
+            format!("page file count exceeds MAX_HEADERS_PER_PACK ({max_count})")
+        }
+        MultiFileReadError::InputRead {
+            index,
+            err: FileReadError::TooLarge { max_bytes },
+        } => format!("page file #{index} exceeds size limit ({max_bytes} bytes)"),
+        MultiFileReadError::InputRead { index, err } => format!("page file #{index}: {err}"),
+        MultiFileReadError::CumulativeTooLarge { max_total_bytes } => {
+            format!("cumulative raw page input exceeds {max_total_bytes} bytes")
         }
     }
-}
-
-fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, PackReadError> {
-    let file = File::open(path).map_err(|_| PackReadError::OpenFailed)?;
-    let meta = file.metadata().map_err(|_| PackReadError::OpenFailed)?;
-    if !meta.is_file() {
-        return Err(PackReadError::NotRegularFile);
-    }
-    let cap = (max_bytes as u64).saturating_add(1);
-    let mut buf = Vec::new();
-    file.take(cap)
-        .read_to_end(&mut buf)
-        .map_err(|_| PackReadError::ReadFailed)?;
-    if buf.len() > max_bytes {
-        return Err(PackReadError::TooLarge { max_bytes });
-    }
-    Ok(buf)
-}
-
-fn read_bounded_pack_file(path: &Path) -> Result<Vec<u8>, PackReadError> {
-    read_bounded_file(path, MAX_PROOF_PACK_BYTES)
-}
-
-#[derive(Debug, Eq, PartialEq)]
-enum PackIoError {
-    EmptyInput,
-    TooManyInputs,
-    InvalidOutPath,
-    OutParentNotDir,
-    OutTargetForbidden,
-    InputRead(usize, PackReadError),
-    CumulativeInputTooLarge,
-    TempCreateFailed,
-    WriteFailed,
-    SyncFailed,
-    RenameFailed,
-}
-
-impl fmt::Display for PackIoError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::EmptyInput => write!(f, "at least one page file is required"),
-            Self::TooManyInputs => write!(
-                f,
-                "page file count exceeds MAX_HEADERS_PER_PACK ({MAX_HEADERS_PER_PACK})"
-            ),
-            Self::InvalidOutPath => {
-                write!(f, "--out must specify a regular file path with a filename")
-            }
-            Self::OutParentNotDir => write!(f, "--out parent directory does not exist"),
-            Self::OutTargetForbidden => {
-                write!(
-                    f,
-                    "--out must not point to an existing symlink, directory, or non-regular file"
-                )
-            }
-            Self::InputRead(idx, PackReadError::TooLarge { max_bytes }) => {
-                write!(f, "page file #{idx} exceeds size limit ({max_bytes} bytes)")
-            }
-            Self::InputRead(idx, err) => write!(f, "page file #{idx}: {err}"),
-            Self::CumulativeInputTooLarge => write!(
-                f,
-                "cumulative raw page input exceeds {MAX_PACK_TOTAL_INPUT_BYTES} bytes"
-            ),
-            Self::TempCreateFailed => {
-                write!(
-                    f,
-                    "failed to create temporary file in --out parent directory"
-                )
-            }
-            Self::WriteFailed => write!(f, "failed writing NPK1 proof pack"),
-            Self::SyncFailed => write!(f, "failed syncing NPK1 proof pack to disk"),
-            Self::RenameFailed => write!(f, "failed atomically renaming NPK1 proof pack"),
-        }
-    }
-}
-
-/// Validate `--out` before running expensive work and return its normalized parent directory.
-fn validate_out_path(out: &Path) -> Result<PathBuf, PackIoError> {
-    if out.file_name().is_none() {
-        return Err(PackIoError::InvalidOutPath);
-    }
-    let parent = match out.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-        _ => PathBuf::from("."),
-    };
-    let parent_meta = fs::metadata(&parent).map_err(|_| PackIoError::OutParentNotDir)?;
-    if !parent_meta.is_dir() {
-        return Err(PackIoError::OutParentNotDir);
-    }
-    match fs::symlink_metadata(out) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(PackIoError::OutTargetForbidden);
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return Err(PackIoError::OutTargetForbidden),
-    }
-    Ok(parent)
-}
-
-fn read_bounded_input_files(
-    paths: &[PathBuf],
-    max_each_bytes: usize,
-    max_total_bytes: usize,
-) -> Result<Vec<Vec<u8>>, PackIoError> {
-    if paths.is_empty() {
-        return Err(PackIoError::EmptyInput);
-    }
-    if paths.len() > MAX_HEADERS_PER_PACK {
-        return Err(PackIoError::TooManyInputs);
-    }
-    let mut cumulative = 0usize;
-    let mut inputs = Vec::with_capacity(paths.len());
-    for (idx, path) in paths.iter().enumerate() {
-        let bytes = read_bounded_file(path, max_each_bytes)
-            .map_err(|err| PackIoError::InputRead(idx + 1, err))?;
-        cumulative = cumulative
-            .checked_add(bytes.len())
-            .ok_or(PackIoError::CumulativeInputTooLarge)?;
-        if cumulative > max_total_bytes {
-            return Err(PackIoError::CumulativeInputTooLarge);
-        }
-        inputs.push(bytes);
-    }
-    Ok(inputs)
-}
-
-struct TempFileGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if self.armed {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-fn unpredictable_temp_name(attempt: u32) -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let seq = TEMP_NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let mut h = Sha256::new();
-    h.update(std::process::id().to_le_bytes());
-    h.update(attempt.to_le_bytes());
-    h.update(seq.to_le_bytes());
-    h.update(nanos.to_le_bytes());
-    let digest = h.finalize();
-    let suffix = encode_lower_hex(&digest[..8]);
-    format!(".nocket-tmp-{suffix}")
-}
-
-fn atomic_write_file(parent: &Path, out: &Path, bytes: &[u8]) -> Result<(), PackIoError> {
-    let mut opened = None;
-    for attempt in 0..MAX_TEMP_CREATE_ATTEMPTS {
-        let tmp_path = parent.join(unpredictable_temp_name(attempt));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-        {
-            Ok(file) => {
-                opened = Some((tmp_path, file));
-                break;
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return Err(PackIoError::TempCreateFailed),
-        }
-    }
-    let Some((tmp_path, mut file)) = opened else {
-        return Err(PackIoError::TempCreateFailed);
-    };
-    let mut guard = TempFileGuard::new(tmp_path.clone());
-    file.write_all(bytes)
-        .map_err(|_| PackIoError::WriteFailed)?;
-    file.sync_all().map_err(|_| PackIoError::SyncFailed)?;
-    drop(file);
-    // Re-check destination symlink immediately before rename (tightens TOCTOU window).
-    if let Ok(meta) = fs::symlink_metadata(out) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return Err(PackIoError::OutTargetForbidden);
-        }
-    }
-    fs::rename(&tmp_path, out).map_err(|_| PackIoError::RenameFailed)?;
-    guard.disarm();
-    Ok(())
 }
 
 /// Canonical single-line JSON metadata projected from [`PackedProofPack`] + edge `byte_len`/`sha256`.
@@ -426,7 +250,7 @@ fn write_and_report_pack(
     packed: &PackedProofPack,
     headline: &str,
 ) -> ExitCode {
-    if let Err(err) = atomic_write_file(parent, out, &packed.bytes) {
+    if let Err(err) = atomic_write_file(parent, out, &packed.bytes, WriteMode::Standard) {
         eprintln!("error: {err}");
         return ExitCode::from(2);
     }
@@ -460,12 +284,14 @@ fn run_pack_command(out: &Path, json: bool, page_paths: &[PathBuf]) -> ExitCode 
     };
     let raw_pages = match read_bounded_input_files(
         page_paths,
+        false,
+        MAX_HEADERS_PER_PACK,
         MAX_VERIFY_PAGE_BYTES,
         MAX_PACK_TOTAL_INPUT_BYTES,
     ) {
         Ok(p) => p,
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", fmt_pack_input_error(err));
             return ExitCode::from(2);
         }
     };
@@ -495,10 +321,16 @@ fn run_concat_packs_command(out: &Path, json: bool, pack_paths: &[PathBuf]) -> E
         }
     };
     let max_total = MAX_PROOF_PACK_BYTES.saturating_add(pack_paths.len().saturating_mul(8));
-    let raw_packs = match read_bounded_input_files(pack_paths, MAX_PROOF_PACK_BYTES, max_total) {
+    let raw_packs = match read_bounded_input_files(
+        pack_paths,
+        false,
+        MAX_HEADERS_PER_PACK,
+        MAX_PROOF_PACK_BYTES,
+        max_total,
+    ) {
         Ok(p) => p,
         Err(err) => {
-            eprintln!("error: {err}");
+            eprintln!("error: {}", fmt_pack_input_error(err));
             return ExitCode::from(2);
         }
     };
@@ -539,7 +371,7 @@ fn run_verify_filters_command(
             return err.exit_code();
         }
     };
-    let bytes = match read_bounded_file(path, MAX_FILTER_BATCH_BYTES) {
+    let bytes = match read_bounded_regular_file(path, MAX_FILTER_BATCH_BYTES) {
         Ok(b) => b,
         Err(err) => {
             eprintln!("error: {err}");
@@ -613,7 +445,7 @@ async fn run_build_filters_command(
             return err.exit_code();
         }
     };
-    if let Err(err) = atomic_write_file(&parent, out, &built.bytes) {
+    if let Err(err) = atomic_write_file(&parent, out, &built.bytes, WriteMode::Standard) {
         eprintln!("error: {err}");
         return ExitCode::from(2);
     }
@@ -638,6 +470,213 @@ async fn run_build_filters_command(
         println!("SHA-256: {}", built.descriptor.sha256);
     }
     ExitCode::SUCCESS
+}
+
+struct ScanArgs<'a> {
+    first_names: &'a [String],
+    filter_mirror: &'a str,
+    expected_first_height: Option<u64>,
+    expected_tip_filter_header: Option<&'a str>,
+    proof_packs: Vec<PathBuf>,
+    cache_dir: Option<&'a Path>,
+    no_cache: bool,
+    json: bool,
+}
+
+fn print_scan_report(report: &ScanReport) {
+    println!("Privacy: Local NGF1 scan (zero watched identities sent on wire)");
+    println!("Filter mirror: {}", report.filter_mirror);
+    println!(
+        "Scanned: #{}..=#{} ({} filters; epochs={} cached, {} fetched; tail={})",
+        report.first_height,
+        report.tip_height,
+        report.filters_scanned,
+        report.epochs_cached,
+        report.epochs_fetched,
+        if report.tail_fetched { "yes" } else { "no" },
+    );
+    if report.first_height > 0 && !report.first_height_pinned {
+        println!(
+            "Notice: mirror starts at #{} (activity before #{} is outside this scan; pass --expected-first-height to pin)",
+            report.first_height, report.first_height,
+        );
+    }
+    let tip_hdr = report.tip_filter_header.to_hex();
+    println!(
+        "Tip: #{} {} (filter_header={}...)",
+        report.tip_height,
+        report.tip_block_id.to_base58(),
+        &tip_hdr[..16],
+    );
+    println!(
+        "Hits: {} ({} false positive(s), {} PoW-bound; RPC quorum {}/{})",
+        report.filter_hits,
+        report.false_positives,
+        report.header_bound_hits,
+        report.rpc_quorum_k,
+        report.rpc_upstreams,
+    );
+    for entry in &report.balances {
+        let b = &entry.balance;
+        println!();
+        println!("First-name: {}", b.first_name.to_base58());
+        match b.status {
+            BalanceStatus::Exact { balance_nicks } => {
+                println!(
+                    "Status: Exact {} ({balance_nicks} nicks)",
+                    format_nock(balance_nicks)
+                );
+            }
+            BalanceStatus::Bounded {
+                min_nicks,
+                max_nicks: Some(max_nicks),
+            } => {
+                println!(
+                    "Status: Bounded {} .. {} ({} ambiguous multi-lock spend(s))",
+                    format_nock(min_nicks),
+                    format_nock(max_nicks),
+                    b.ambiguous_count,
+                );
+            }
+            BalanceStatus::Bounded {
+                min_nicks,
+                max_nicks: None,
+            } => {
+                if b.ambiguous_count > 0 {
+                    println!(
+                        "Status: Bounded >= {} ({} unexpanded v0 coinbase block(s), {} ambiguous multi-lock spend(s))",
+                        format_nock(min_nicks),
+                        b.incomplete_coinbase_count,
+                        b.ambiguous_count,
+                    );
+                } else {
+                    println!(
+                        "Status: Bounded >= {} ({} unexpanded v0 coinbase block(s))",
+                        format_nock(min_nicks),
+                        b.incomplete_coinbase_count,
+                    );
+                }
+            }
+            BalanceStatus::Underflow {
+                total_received,
+                exact_spent,
+            } => {
+                println!(
+                    "Status: Underflow (missing earlier history: spent {} > received {} since #{})",
+                    format_nock(exact_spent),
+                    format_nock(total_received),
+                    report.first_height,
+                );
+            }
+        }
+        println!(
+            "Received: {} ({} nicks) | Spent: {} ({} nicks)",
+            format_nock(b.total_received),
+            b.total_received,
+            format_nock(b.exact_spent),
+            b.exact_spent,
+        );
+        if entry.matched_height_count > 0 {
+            let heights_str: Vec<String> = entry
+                .matched_heights
+                .iter()
+                .map(|h| format!("#{h}"))
+                .collect();
+            let suffix = if entry.matched_height_count > MAX_REPORTED_MATCHED_ITEMS as u64 {
+                format!(
+                    " (showing first {MAX_REPORTED_MATCHED_ITEMS} of {})",
+                    entry.matched_height_count
+                )
+            } else {
+                String::new()
+            };
+            println!(
+                "Matched heights ({}): {}{suffix}",
+                entry.matched_height_count,
+                heights_str.join(", ")
+            );
+        }
+        if entry.matched_tx_count > 0 {
+            let txs_str: Vec<String> = entry.matched_tx_ids.iter().map(|t| t.to_base58()).collect();
+            let suffix = if entry.matched_tx_count > MAX_REPORTED_MATCHED_ITEMS as u64 {
+                format!(
+                    " (showing first {MAX_REPORTED_MATCHED_ITEMS} of {})",
+                    entry.matched_tx_count
+                )
+            } else {
+                String::new()
+            };
+            println!(
+                "Matched txs ({}): {}{suffix}",
+                entry.matched_tx_count,
+                txs_str.join(", ")
+            );
+        }
+    }
+}
+
+async fn run_scan_command(rpc: &RpcFlags<'_>, args: ScanArgs<'_>) -> ExitCode {
+    let xdg = std::env::var("XDG_CACHE_HOME").ok();
+    let home = std::env::var("HOME").ok();
+    let local_app = std::env::var("LOCALAPPDATA").ok();
+    let cache_plan = match CachePlan::resolve(
+        args.cache_dir,
+        args.no_cache,
+        xdg.as_deref(),
+        home.as_deref(),
+        local_app.as_deref(),
+    ) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return err.exit_code();
+        }
+    };
+    let plan = match ScanPlan::new(
+        args.first_names,
+        args.filter_mirror,
+        args.expected_first_height,
+        args.expected_tip_filter_header,
+        cache_plan,
+        args.proof_packs,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return err.exit_code();
+        }
+    };
+
+    let (driver, _) = match build_driver(rpc.endpoints, rpc.quorum, rpc.max_skew, rpc.timeout_secs)
+    {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+
+    let req_timeout = Duration::from_secs(rpc.timeout_secs);
+    let conn_timeout = Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS).min(req_timeout);
+    let fetcher = match HyperMirrorClient::new(plan.mirror().clone(), conn_timeout, req_timeout) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    match run_private_scan(&plan, &fetcher, &driver).await {
+        Ok(report) => {
+            if args.json {
+                println!("{}", report.to_json());
+            } else {
+                print_scan_report(&report);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            err.exit_code()
+        }
+    }
 }
 
 fn parse_block_selector(raw: &str) -> Result<BlockSelector, &'static str> {
@@ -794,6 +833,34 @@ async fn run(cli: Cli) -> ExitCode {
             };
             return run_build_filters_command(&rpc, from, to, &out, prev_header.as_deref(), json)
                 .await;
+        }
+        Command::Scan {
+            first_names,
+            filter_mirror,
+            expected_first_height,
+            expected_tip_filter_header,
+            proof_packs,
+            cache_dir,
+            no_cache,
+            json,
+        } => {
+            let rpc = RpcFlags {
+                endpoints: &endpoints,
+                quorum,
+                max_skew,
+                timeout_secs,
+            };
+            let args = ScanArgs {
+                first_names: &first_names,
+                filter_mirror: &filter_mirror,
+                expected_first_height,
+                expected_tip_filter_header: expected_tip_filter_header.as_deref(),
+                proof_packs,
+                cache_dir: cache_dir.as_deref(),
+                no_cache,
+                json,
+            };
+            return run_scan_command(&rpc, args).await;
         }
         _ => match build_driver(&endpoints, quorum, max_skew, timeout_secs) {
             Ok(v) => v,
@@ -958,7 +1025,8 @@ async fn run(cli: Cli) -> ExitCode {
         Command::Pack { .. }
         | Command::ConcatPacks { .. }
         | Command::BuildFilters { .. }
-        | Command::VerifyFilters { .. } => ExitCode::from(2),
+        | Command::VerifyFilters { .. }
+        | Command::Scan { .. } => ExitCode::from(2),
         Command::Serve { listen } => {
             let listen_addr = match ListenAddr::parse(&listen) {
                 Ok(addr) => addr,
@@ -1005,7 +1073,10 @@ async fn run(cli: Cli) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::{self, File};
     use std::io::Write;
+
+    use nocket_proxy::fs_io::AtomicWriteError;
 
     use super::*;
 
@@ -1023,7 +1094,7 @@ mod tests {
         let dir = std::env::temp_dir();
         assert_eq!(
             read_bounded_pack_file(&dir),
-            Err(PackReadError::NotRegularFile)
+            Err(FileReadError::SymlinkOrNonRegular)
         );
 
         let nonce = SystemTime::now()
@@ -1053,7 +1124,7 @@ mod tests {
         let _ = std::fs::remove_file(&oversized_path);
         assert_eq!(
             res,
-            Err(PackReadError::TooLarge {
+            Err(FileReadError::TooLarge {
                 max_bytes: MAX_PROOF_PACK_BYTES
             })
         );
@@ -1067,26 +1138,26 @@ mod tests {
         );
         assert_eq!(
             validate_out_path(Path::new("/")),
-            Err(PackIoError::InvalidOutPath)
+            Err(AtomicWriteError::InvalidOutPath)
         );
         assert_eq!(
             validate_out_path(Path::new(".")),
-            Err(PackIoError::InvalidOutPath)
+            Err(AtomicWriteError::InvalidOutPath)
         );
         assert_eq!(
             validate_out_path(Path::new("..")),
-            Err(PackIoError::InvalidOutPath)
+            Err(AtomicWriteError::InvalidOutPath)
         );
         assert_eq!(
             validate_out_path(&std::env::temp_dir()),
-            Err(PackIoError::OutTargetForbidden)
+            Err(AtomicWriteError::OutTargetForbidden)
         );
         let missing_parent = std::env::temp_dir()
             .join(format!("nocket_no_such_dir_{}", std::process::id()))
             .join("out.npk1");
         assert_eq!(
             validate_out_path(&missing_parent),
-            Err(PackIoError::OutParentNotDir)
+            Err(AtomicWriteError::OutParentNotDir)
         );
     }
 
@@ -1105,7 +1176,10 @@ mod tests {
         }
         let out = dir.join("pack.npk1");
         let payload = b"NPK1\x01\x00\x00\x00test-payload";
-        assert_eq!(atomic_write_file(&dir, &out, payload), Ok(()));
+        assert_eq!(
+            atomic_write_file(&dir, &out, payload, WriteMode::Standard),
+            Ok(())
+        );
         let read_back = match fs::read(&out) {
             Ok(b) => b,
             Err(e) => panic!("read written pack: {e}"),

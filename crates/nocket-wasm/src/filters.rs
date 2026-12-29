@@ -19,7 +19,7 @@ use alloc::vec::Vec;
 use nocket_core::filter::{
     decode_filter_batch, verify_filter_header_chain, FilterError, FilterHeader, MAX_WATCHLIST_LEN,
 };
-use nocket_core::ledger::{BalanceStatus, LedgerError, WatchLedger, MAX_APPLIED_HIT_BLOCKS};
+use nocket_core::ledger::{LedgerError, WatchLedger, MAX_APPLIED_HIT_BLOCKS};
 use nocket_core::quorum::{
     quorum_block_details, quorum_tx_details, KofN, KofNError, QuorumOutcome, UpstreamFailure,
     UpstreamId, UpstreamReply, MAX_UPSTREAMS,
@@ -1353,63 +1353,7 @@ impl VaneFilterScanner {
                 out.push(',');
             }
             first = false;
-
-            let mut amb_json = String::from("[");
-            for (idx, spend) in bal.ambiguous_spends.iter().enumerate() {
-                if idx > 0 {
-                    amb_json.push(',');
-                }
-                amb_json.push_str(&format!(
-                    "{{\"tx_id\":\"{}\",\"height\":\"{}\",\"max_nicks\":\"{}\"}}",
-                    spend.tx_id.to_base58(),
-                    spend.height,
-                    spend.max_nicks,
-                ));
-            }
-            amb_json.push(']');
-
-            let mut inc_json = String::from("[");
-            for (idx, h) in bal.incomplete_coinbase_heights.iter().enumerate() {
-                if idx > 0 {
-                    inc_json.push(',');
-                }
-                inc_json.push_str(&format!("\"{h}\""));
-            }
-            inc_json.push(']');
-
-            let status_json = match bal.status {
-                BalanceStatus::Exact { balance_nicks } => {
-                    format!("{{\"tag\":\"exact\",\"balance_nicks\":\"{balance_nicks}\"}}")
-                }
-                BalanceStatus::Bounded {
-                    min_nicks,
-                    max_nicks: Some(max),
-                } => format!(
-                    "{{\"tag\":\"bounded\",\"min_nicks\":\"{min_nicks}\",\"max_nicks\":\"{max}\"}}"
-                ),
-                BalanceStatus::Bounded {
-                    min_nicks,
-                    max_nicks: None,
-                } => format!(
-                    "{{\"tag\":\"bounded\",\"min_nicks\":\"{min_nicks}\",\"max_nicks\":null}}"
-                ),
-                BalanceStatus::Underflow {
-                    total_received,
-                    exact_spent,
-                } => format!(
-                    "{{\"tag\":\"underflow\",\"total_received\":\"{total_received}\",\"exact_spent\":\"{exact_spent}\"}}"
-                ),
-            };
-
-            out.push_str(&format!(
-                "{{\"first_name\":\"{}\",\"total_received\":\"{}\",\"exact_spent\":\"{}\",\"ambiguous_count\":\"{}\",\"ambiguous_max_sum\":\"{}\",\"ambiguous_spends\":{amb_json},\"incomplete_coinbase_count\":\"{}\",\"incomplete_coinbase_heights\":{inc_json},\"status\":{status_json}}}",
-                bal.first_name.to_base58(),
-                bal.total_received,
-                bal.exact_spent,
-                bal.ambiguous_count,
-                bal.ambiguous_max_sum,
-                bal.incomplete_coinbase_count,
-            ));
+            out.push_str(&bal.to_json());
         }
         out.push(']');
         out

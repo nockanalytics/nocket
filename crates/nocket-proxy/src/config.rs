@@ -179,6 +179,28 @@ impl EndpointUrl {
         }
     }
 
+    /// Canonical HTTP `Host` / HTTP/2 `:authority` value omitting default scheme ports (`80`/`443`).
+    pub fn authority_without_default_port(&self) -> String {
+        let omit_port = self.port == self.scheme.default_port();
+        match (&self.host, omit_port) {
+            (CanonicalHost::Ip(IpAddr::V6(v6)), true) => format!("[{v6}]"),
+            (CanonicalHost::Ip(IpAddr::V6(v6)), false) => format!("[{v6}]:{}", self.port),
+            (CanonicalHost::Ip(IpAddr::V4(v4)), true) => v4.to_string(),
+            (CanonicalHost::Ip(IpAddr::V4(v4)), false) => format!("{v4}:{}", self.port),
+            (CanonicalHost::Dns(name), true) => name.clone(),
+            (CanonicalHost::Dns(name), false) => format!("{name}:{}", self.port),
+        }
+    }
+
+    /// Canonical `scheme://authority` origin omitting default scheme ports (for HTTP/2 request URIs).
+    pub fn origin_for_http2(&self) -> String {
+        format!(
+            "{}://{}",
+            self.scheme.as_str(),
+            self.authority_without_default_port()
+        )
+    }
+
     /// Canonical `scheme://host:port` URI (with IPv6 brackets when applicable).
     pub fn canonical_uri(&self) -> String {
         match &self.host {
@@ -570,6 +592,29 @@ mod tests {
         let ep = must(EndpointUrl::parse("https://[::1]"), "https ipv6");
         assert_eq!(ep.canonical_host(), "::1");
         assert_eq!(ep.canonical_uri(), "https://[::1]:443");
+        assert_eq!(ep.authority_without_default_port(), "[::1]");
+        assert_eq!(ep.origin_for_http2(), "https://[::1]");
+
+        let ep_port = must(EndpointUrl::parse("https://[::1]:8443"), "https ipv6 port");
+        assert_eq!(ep_port.authority_without_default_port(), "[::1]:8443");
+        assert_eq!(ep_port.origin_for_http2(), "https://[::1]:8443");
+
+        let ep_dns = must(
+            EndpointUrl::parse("https://snapshots.nockanalytics.com"),
+            "https dns default port",
+        );
+        assert_eq!(
+            ep_dns.authority_without_default_port(),
+            "snapshots.nockanalytics.com"
+        );
+        assert_eq!(
+            ep_dns.origin_for_http2(),
+            "https://snapshots.nockanalytics.com"
+        );
+
+        let ep_http = must(EndpointUrl::parse("http://127.0.0.1:8080"), "http v4 port");
+        assert_eq!(ep_http.authority_without_default_port(), "127.0.0.1:8080");
+        assert_eq!(ep_http.origin_for_http2(), "http://127.0.0.1:8080");
     }
 
     #[test]

@@ -24,8 +24,8 @@ use nocket_core::quorum::{
     QuorumValue, UpstreamFailure, UpstreamId,
 };
 use nocket_core::reducer::{
-    reduce, Card, Event, KernelState, PageCursorId, QueryFailure, QueryResult, ReducerError,
-    RequestId, TransportFailure,
+    reduce, Card, Event, KernelState, PackPlanError, PageCursorId, QueryFailure, QueryResult,
+    ReducerError, RequestId, TransportFailure,
 };
 use nocket_core::rpc::{
     BlockDetails, BlockSelector, BlocksSnapshot, Identity, Note, ReadRpc, RpcKind, TxBlockRef,
@@ -618,6 +618,18 @@ impl VaneDriver {
         self.lock_kernel().session_epoch
     }
 
+    pub fn verified_header(&self, height: u64) -> Option<Header> {
+        self.lock_kernel().kernel.verified_header(height).cloned()
+    }
+
+    pub fn verified_tip(&self) -> Option<Header> {
+        self.lock_kernel().kernel.verified_tip().cloned()
+    }
+
+    pub fn verified_header_count(&self) -> usize {
+        self.lock_kernel().kernel.verified_header_count()
+    }
+
     fn start_step(&self, make_event: impl FnOnce(RequestId) -> Event) -> (RequestId, Vec<Card>) {
         let mut cell = self.lock_kernel();
         let request_id = cell.alloc_request_id();
@@ -1029,6 +1041,20 @@ impl VaneDriver {
                 required_k: self.required_quorum,
                 failures: summary.failed,
             })
+        }
+    }
+
+    /// Validate `NPK1` pack framing/linkage without running STARK verification or mutating state,
+    /// returning `(first_height, last_height)`.
+    pub fn plan_pack_bounds(&self, pack_bytes: &[u8]) -> Result<(u64, u64), DriverError> {
+        let cell = self.lock_kernel();
+        match cell
+            .kernel
+            .plan_pack_verification(RequestId(0), pack_bytes.to_vec())
+        {
+            Ok(plan) => Ok((plan.first_height(), plan.last_height())),
+            Err(PackPlanError::Verify(err)) => Err(DriverError::ProofPackRejected(err)),
+            Err(PackPlanError::Reducer(err)) => Err(DriverError::ReducerRejected(err)),
         }
     }
 

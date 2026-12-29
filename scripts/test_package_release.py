@@ -72,6 +72,12 @@ class PackageReleaseTests(unittest.TestCase):
         workflow_targets = [entry["target"] for entry in matrix_entries]
         self.assertEqual(workflow_targets, list(pr.TARGETS))
 
+        allowed_runners = {"macos-15", "ubuntu-24.04"}
+        workflow_os = [entry["os"] for entry in matrix_entries]
+        self.assertTrue(set(workflow_os).issubset(allowed_runners))
+        self.assertIn("macos-15", workflow_os)
+        self.assertNotIn("macos-14", workflow_os)
+
     def test_resolve_tag_validates_cargo_toml_and_rejects_mismatch_or_traversal(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

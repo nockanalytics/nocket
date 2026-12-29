@@ -11,7 +11,11 @@
 
 pub mod config;
 pub mod driver;
+pub mod filter_mirror;
 pub mod filters;
+pub mod fs_io;
+pub mod mirror_http;
 pub mod reencode;
+pub mod scan;
 pub mod server;
 pub mod transport;
