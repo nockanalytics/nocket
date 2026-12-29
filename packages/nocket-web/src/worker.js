@@ -3,8 +3,22 @@
 // Zero consensus logic or fork-choice lives here: `worker.js` initializes WASM, molds external
 // inputs, and interprets `SyncCard`s emitted by `sync.js`.
 
-import initWasm, { kernelLimitsJson, NocketWasm } from "./nocket_wasm.js";
-import { openNks1Store } from "./opfs.js";
+import initWasm, {
+  encodeGetBlockDetailsRequest,
+  encodeGetTransactionDetailsRequest,
+  kernelLimitsJson,
+  NocketFilterScanner,
+  NocketWasm,
+} from "./nocket_wasm.js";
+import {
+  composeFilterStatus,
+  isValidWatchInput,
+  moldScannerError,
+  moldScannerStatus,
+  parseFilterConfig,
+  runPrivateFilterScan,
+} from "./filters.js";
+import { openFilterCacheStore, openNks1Store } from "./opfs.js";
 import {
   moldKernelLimits,
   moldPackPlan,
@@ -32,6 +46,14 @@ let pollTimer = null;
 let shuttingDown = false;
 let activeVerifyRun = null;
 
+// Opt-in private filter scanner state (initialized strictly when `msg.filters` is passed to `start`).
+let filterConfig = null;
+let filterStore = null;
+let scanner = null;
+let filterRestoredFromOpfs = false;
+let filterStatus = null;
+let activeFilterRun = null;
+
 function abortActiveVerification() {
   if (activeVerifyRun !== null) {
     activeVerifyRun.aborted = true;
@@ -40,6 +62,58 @@ function abortActiveVerification() {
     }
     activeVerifyRun = null;
   }
+}
+
+function abortActiveFilterScan() {
+  if (activeFilterRun !== null) {
+    activeFilterRun.aborted = true;
+    try {
+      activeFilterRun.controller.abort("aborted");
+    } catch {
+      // Best-effort abort.
+    }
+    activeFilterRun = null;
+  }
+}
+
+function freeScanner() {
+  if (scanner !== null) {
+    try {
+      scanner.free();
+    } catch {
+      // Best-effort cleanup.
+    }
+    scanner = null;
+  }
+}
+
+function freshScanner() {
+  freeScanner();
+  scanner = new NocketFilterScanner();
+}
+
+function postWorkerStatus(baseStatus) {
+  self.postMessage({
+    kind: "status",
+    status: Object.freeze({
+      ...baseStatus,
+      filterStatus,
+    }),
+  });
+}
+
+function emitFilterStatus(nextFilterStatus) {
+  filterStatus = nextFilterStatus;
+  if (!shuttingDown && syncState !== null) {
+    postWorkerStatus(peekWorkerStatus(syncState));
+  }
+}
+
+function buildFilterEdgeStatus(edgeFields) {
+  if (scanner === null || limits === null) {
+    return null;
+  }
+  return composeFilterStatus(moldScannerStatus(scanner.statusJson(), limits), edgeFields);
 }
 
 function stopPollTimer() {
@@ -53,7 +127,10 @@ function startPollTimer() {
   stopPollTimer();
   if (pollConfig && pollConfig.kind === "interval") {
     pollTimer = setInterval(() => {
-      void dispatch({ type: "sync_requested", nowMs: Date.now() });
+      enqueueWorkerTask(async () => {
+        await dispatch({ type: "sync_requested", nowMs: Date.now() });
+        await runFilterScanIfEligible();
+      });
     }, pollConfig.ms);
   }
 }
@@ -551,7 +628,7 @@ async function dispatch(event) {
 async function interpretCard(card) {
   switch (card.type) {
     case "emit_status": {
-      self.postMessage({ kind: "status", status: card.status });
+      postWorkerStatus(card.status);
       return;
     }
     case "stop_polling": {
@@ -575,6 +652,23 @@ async function interpretCard(card) {
         }
       }
       freshKernel();
+      if (filterStore !== null) {
+        try {
+          await filterStore.clear();
+        } catch {
+          // Best-effort OPFS filter cache clear on explicit reset.
+        }
+        freshScanner();
+        filterRestoredFromOpfs = false;
+        filterStatus = buildFilterEdgeStatus({
+          state: "idle",
+          storage: filterStore.mode,
+          cachedEpochs: 0,
+          downloadedEpochs: 0,
+          restoredFromOpfs: false,
+          error: null,
+        });
+      }
       return;
     }
     case "save_nks1": {
@@ -651,16 +745,179 @@ async function interpretCard(card) {
   }
 }
 
+async function runFilterScanIfEligible({ explicit = false } = {}) {
+  if (shuttingDown || syncState === null || scanner === null || filterStore === null || filterConfig === null) {
+    return;
+  }
+  if (syncState.state === "tamper_detected") {
+    if (explicit) {
+      emitFilterStatus(
+        buildFilterEdgeStatus({
+          state: "error",
+          storage: filterStore.mode,
+          cachedEpochs: filterStatus ? filterStatus.cachedEpochs : 0,
+          downloadedEpochs: filterStatus ? filterStatus.downloadedEpochs : 0,
+          restoredFromOpfs: filterRestoredFromOpfs,
+          error: Object.freeze({
+            kind: "vane",
+            code: "tamper_detected",
+            detail: "filter scanning refused while verifier is in tamper_detected state",
+          }),
+        })
+      );
+    }
+    return;
+  }
+  if (syncState.state === "paused") {
+    return;
+  }
+
+  const kernelSnap = moldScannerStatus(scanner.statusJson(), limits);
+  if (kernelSnap.watchlist.length === 0) {
+    emitFilterStatus(
+      composeFilterStatus(kernelSnap, {
+        state: "idle",
+        storage: filterStore.mode,
+        cachedEpochs: 0,
+        downloadedEpochs: 0,
+        restoredFromOpfs: filterRestoredFromOpfs,
+        error: null,
+      })
+    );
+    return;
+  }
+
+  abortActiveFilterScan();
+  const run = { aborted: false, controller: new AbortController() };
+  activeFilterRun = run;
+
+  emitFilterStatus(
+    composeFilterStatus(kernelSnap, {
+      state: "scanning",
+      storage: filterStore.mode,
+      cachedEpochs: 0,
+      downloadedEpochs: 0,
+      restoredFromOpfs: filterRestoredFromOpfs,
+      error: null,
+    })
+  );
+
+  try {
+    const finalStatus = await runPrivateFilterScan({
+      scanner,
+      getVerifier: () => (kernel !== null ? kernel : undefined),
+      encodeBlockReq: encodeGetBlockDetailsRequest,
+      encodeTxReq: encodeGetTransactionDetailsRequest,
+      filterConfig,
+      limits,
+      fetchImpl: fetch,
+      opfsCache: filterStore,
+      storage: filterStore.mode,
+      restoredFromOpfs: filterRestoredFromOpfs,
+      signal: run.controller.signal,
+      onProgress(progressStatus) {
+        if (!run.aborted && !shuttingDown) {
+          emitFilterStatus(progressStatus);
+        }
+      },
+    });
+    if (!run.aborted && !shuttingDown) {
+      emitFilterStatus(finalStatus);
+    }
+  } catch (err) {
+    if (run.aborted || shuttingDown || (err instanceof PackMoldError && err.code === "aborted")) {
+      return;
+    }
+    emitFilterStatus(
+      buildFilterEdgeStatus({
+        state: "error",
+        storage: filterStore.mode,
+        cachedEpochs: filterStatus ? filterStatus.cachedEpochs : 0,
+        downloadedEpochs: filterStatus ? filterStatus.downloadedEpochs : 0,
+        restoredFromOpfs: filterRestoredFromOpfs,
+        error: moldScannerError(err, limits),
+      })
+    );
+  } finally {
+    if (activeFilterRun === run) {
+      activeFilterRun = null;
+    }
+  }
+}
+
+function validateWatchEntryInput(raw) {
+  if (!isValidWatchInput(raw)) {
+    throw new PackMoldError("invalid_watchlist_entry", "watchlist entry must be a trimmed non-empty string");
+  }
+  return raw;
+}
+
+async function handleFilterWatchlistCommand(msg) {
+  if (shuttingDown || scanner === null || filterStore === null || filterConfig === null) {
+    return;
+  }
+  try {
+    if (msg.type === "filter_add_watch") {
+      const entry = validateWatchEntryInput(msg.firstName);
+      scanner.addWatchFirstName(entry);
+    } else if (msg.type === "filter_remove_watch") {
+      const entry = validateWatchEntryInput(msg.firstName);
+      scanner.removeWatchFirstName(entry);
+    } else if (msg.type === "filter_set_watchlist") {
+      if (!Array.isArray(msg.firstNames)) {
+        throw new PackMoldError("invalid_watchlist_entry", "watchlist must be an array");
+      }
+      if (msg.firstNames.length > limits.maxWatchlistLen) {
+        throw new PackMoldError("watchlist_too_large", "watchlist exceeds maxWatchlistLen");
+      }
+      const cleaned = msg.firstNames.map((entry) => validateWatchEntryInput(entry));
+      scanner.setWatchlist(cleaned);
+    } else {
+      return;
+    }
+
+    const kernelSnap = moldScannerStatus(scanner.statusJson(), limits);
+    await filterStore.saveWatchlist(kernelSnap.watchlist);
+    emitFilterStatus(
+      composeFilterStatus(kernelSnap, {
+        state: "idle",
+        storage: filterStore.mode,
+        cachedEpochs: 0,
+        downloadedEpochs: 0,
+        restoredFromOpfs: filterRestoredFromOpfs,
+        error: null,
+      })
+    );
+    if (kernelSnap.watchlist.length > 0) {
+      await runFilterScanIfEligible();
+    }
+  } catch (err) {
+    emitFilterStatus(
+      buildFilterEdgeStatus({
+        state: "error",
+        storage: filterStore.mode,
+        cachedEpochs: filterStatus ? filterStatus.cachedEpochs : 0,
+        downloadedEpochs: filterStatus ? filterStatus.downloadedEpochs : 0,
+        restoredFromOpfs: filterRestoredFromOpfs,
+        error: moldScannerError(err, limits),
+      })
+    );
+  }
+}
+
 async function handleStart(msg) {
   let mirrorOrigin;
   let poll;
+  const hasFilters = msg.filters !== undefined && msg.filters !== null;
   try {
     mirrorOrigin = parseMirrorOrigin(msg.mirrorOrigin);
     poll = parsePollConfig(msg.poll);
+    if (hasFilters) {
+      parseFilterConfig(msg.filters, mirrorOrigin, null);
+    }
   } catch (err) {
-    self.postMessage({
-      kind: "status",
-      status: Object.freeze({
+    postWorkerStatus(
+      Object.freeze({
         state: "error",
         storage: "memory",
         mirrorOrigin: typeof msg.mirrorOrigin === "string" ? msg.mirrorOrigin : "",
@@ -671,31 +928,37 @@ async function handleStart(msg) {
         lastCheckedAtMs: Date.now(),
         restoredFromOpfs: false,
         error: toVaneError(err, "invalid_mirror_origin"),
-      }),
-    });
+      })
+    );
     return;
   }
 
   pollConfig = poll;
   syncState = initSyncState(mirrorOrigin);
-  self.postMessage({
-    kind: "status",
-    status: Object.freeze({
+  filterConfig = null;
+  filterStore = null;
+  freeScanner();
+  filterRestoredFromOpfs = false;
+  filterStatus = null;
+
+  postWorkerStatus(
+    Object.freeze({
       ...peekWorkerStatus(syncState),
       state: "syncing",
-    }),
-  });
+    })
+  );
 
   try {
     await ensureWasmInitialized();
   } catch (err) {
-    const failed = Object.freeze({
-      ...peekWorkerStatus(syncState),
-      state: "error",
-      lastCheckedAtMs: Date.now(),
-      error: toVaneError(err, "wasm_init_failed"),
-    });
-    self.postMessage({ kind: "status", status: failed });
+    postWorkerStatus(
+      Object.freeze({
+        ...peekWorkerStatus(syncState),
+        state: "error",
+        lastCheckedAtMs: Date.now(),
+        error: toVaneError(err, "wasm_init_failed"),
+      })
+    );
     return;
   }
 
@@ -724,6 +987,35 @@ async function handleStart(msg) {
     freshKernel();
   }
 
+  // Opt-in private filter scanner initialization (single deterministic watchlist boot path).
+  let filterBootError = null;
+  if (hasFilters) {
+    filterStore = await openFilterCacheStore(limits);
+    freshScanner();
+    try {
+      filterConfig = parseFilterConfig(msg.filters, mirrorOrigin, limits);
+      const persisted = await filterStore.loadWatchlist();
+      if (persisted !== null) {
+        scanner.setWatchlist(persisted);
+        filterRestoredFromOpfs = true;
+      } else if (filterConfig.watchlist !== undefined) {
+        scanner.setWatchlist([...filterConfig.watchlist]);
+        const bootSnap = moldScannerStatus(scanner.statusJson(), limits);
+        await filterStore.saveWatchlist(bootSnap.watchlist);
+      }
+    } catch (err) {
+      filterBootError = moldScannerError(err, limits);
+    }
+    filterStatus = buildFilterEdgeStatus({
+      state: filterBootError !== null ? "error" : "idle",
+      storage: filterStore.mode,
+      cachedEpochs: 0,
+      downloadedEpochs: 0,
+      restoredFromOpfs: filterRestoredFromOpfs,
+      error: filterBootError,
+    });
+  }
+
   await dispatch({
     type: "boot_loaded",
     tip: restoredTip,
@@ -733,9 +1025,34 @@ async function handleStart(msg) {
 
   startPollTimer();
   await dispatch({ type: "sync_requested", nowMs: Date.now() });
+  if (hasFilters && filterBootError === null) {
+    await runFilterScanIfEligible();
+  }
 }
 
 let queue = Promise.resolve();
+
+function enqueueWorkerTask(task) {
+  queue = queue
+    .then(async () => {
+      if (shuttingDown) {
+        return;
+      }
+      await task();
+    })
+    .catch((err) => {
+      if (!shuttingDown && syncState !== null) {
+        postWorkerStatus(
+          Object.freeze({
+            ...peekWorkerStatus(syncState),
+            state: "error",
+            lastCheckedAtMs: Date.now(),
+            error: toVaneError(err, "network_error"),
+          })
+        );
+      }
+    });
+}
 
 self.addEventListener("message", (event) => {
   const msg = event.data;
@@ -744,49 +1061,51 @@ self.addEventListener("message", (event) => {
   }
   if (msg.type === "pause" || msg.type === "reset" || msg.type === "shutdown") {
     abortActiveVerification();
+    abortActiveFilterScan();
+  } else if (
+    msg.type === "filter_add_watch" ||
+    msg.type === "filter_remove_watch" ||
+    msg.type === "filter_set_watchlist"
+  ) {
+    abortActiveFilterScan();
   }
-  queue = queue
-    .then(async () => {
-      if (shuttingDown) {
-        return;
-      }
-      switch (msg.type) {
-        case "start":
-          await handleStart(msg);
-          break;
-        case "sync_now":
-          await dispatch({ type: "sync_requested", nowMs: Date.now() });
-          break;
-        case "pause":
-          await dispatch({ type: "pause" });
-          break;
-        case "resume":
-          await dispatch({ type: "resume", nowMs: Date.now() });
-          break;
-        case "reset":
-          await dispatch({ type: "reset" });
-          break;
-        case "shutdown":
-          shuttingDown = true;
-          stopPollTimer();
-          freeKernel();
-          self.close();
-          break;
-        default:
-          break;
-      }
-    })
-    .catch((err) => {
-      if (!shuttingDown && syncState !== null) {
-        self.postMessage({
-          kind: "status",
-          status: Object.freeze({
-            ...peekWorkerStatus(syncState),
-            state: "error",
-            lastCheckedAtMs: Date.now(),
-            error: toVaneError(err, "network_error"),
-          }),
-        });
-      }
-    });
+  enqueueWorkerTask(async () => {
+    switch (msg.type) {
+      case "start":
+        await handleStart(msg);
+        break;
+      case "sync_now":
+        await dispatch({ type: "sync_requested", nowMs: Date.now() });
+        await runFilterScanIfEligible();
+        break;
+      case "pause":
+        await dispatch({ type: "pause" });
+        break;
+      case "resume":
+        await dispatch({ type: "resume", nowMs: Date.now() });
+        await runFilterScanIfEligible();
+        break;
+      case "reset":
+        await dispatch({ type: "reset" });
+        break;
+      case "filter_add_watch":
+      case "filter_remove_watch":
+      case "filter_set_watchlist":
+        await handleFilterWatchlistCommand(msg);
+        break;
+      case "filter_scan_now":
+        await runFilterScanIfEligible({ explicit: true });
+        break;
+      case "shutdown":
+        shuttingDown = true;
+        stopPollTimer();
+        abortActiveFilterScan();
+        freeScanner();
+        freeKernel();
+        self.close();
+        break;
+      default:
+        break;
+    }
+  });
 });

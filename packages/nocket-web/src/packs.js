@@ -11,8 +11,8 @@ const MAX_POLL_INTERVAL_MS = 300_000;
 const MAX_U64 = 18446744073709551615n;
 
 const CANONICAL_DEC_RE = /^(?:0|[1-9][0-9]*)$/;
-const HEX_16_RE = /^[0-9a-f]{16}$/;
-const HEX_64_RE = /^[0-9a-f]{64}$/;
+export const HEX_16_RE = /^[0-9a-f]{16}$/;
+export const HEX_64_RE = /^[0-9a-f]{64}$/;
 const HEX_WORK_RE = /^0x(?:0|[1-9a-f][0-9a-f]*)$/;
 const BASE58_CHARS_RE = /^[1-9A-HJ-NP-Za-km-z]+$/;
 const CONTENT_LENGTH_RE = /^[0-9]+$/;
@@ -46,6 +46,21 @@ const KERNEL_LIMIT_KEYS = new Set([
   "default_upstream_count",
   "verify_error_codes",
   "reducer_error_codes",
+  "filter_epoch_size",
+  "max_filter_batch_bytes",
+  "max_filters_per_batch",
+  "max_watchlist_len",
+  "max_rpc_reply_bytes",
+  "max_grpc_web_trailers_bytes",
+  "max_grpc_web_response_bytes",
+  "max_concurrent_tx_rounds",
+  "max_txs_per_block",
+  "max_upstreams",
+  "ngf1_magic",
+  "filter_genesis_prev_hex",
+  "rpc_path_get_block_details",
+  "rpc_path_get_transaction_details",
+  "scanner_error_codes",
 ]);
 const VERIFIED_TIP_KEYS = new Set([
   "height",
@@ -88,7 +103,7 @@ export function toVaneError(err, fallbackCode = "network_error") {
   return Object.freeze({ kind: "vane", code: fallbackCode, detail });
 }
 
-function isPlainObject(val) {
+export function isPlainObject(val) {
   if (val === null || typeof val !== "object" || Array.isArray(val)) {
     return false;
   }
@@ -96,7 +111,7 @@ function isPlainObject(val) {
   return proto === Object.prototype || proto === null;
 }
 
-function assertExactOwnKeys(obj, expectedKeys, errorCode, label) {
+export function assertExactOwnKeys(obj, expectedKeys, errorCode, label) {
   if (!isPlainObject(obj)) {
     throw new PackMoldError(errorCode, `${label} must be a plain object`);
   }
@@ -111,7 +126,7 @@ function assertExactOwnKeys(obj, expectedKeys, errorCode, label) {
   }
 }
 
-function parseCanonicalU64String(raw, errorCode, label) {
+export function parseCanonicalU64String(raw, errorCode, label) {
   if (typeof raw !== "string" || !CANONICAL_DEC_RE.test(raw)) {
     throw new PackMoldError(errorCode, `${label} is not a canonical unsigned decimal`);
   }
@@ -122,14 +137,14 @@ function parseCanonicalU64String(raw, errorCode, label) {
   return val;
 }
 
-function parseSafeNonNegInt(val, errorCode, label) {
+export function parseSafeNonNegInt(val, errorCode, label) {
   if (typeof val !== "number" || !Number.isSafeInteger(val) || val < 0) {
     throw new PackMoldError(errorCode, `${label} must be a non-negative safe integer`);
   }
   return val;
 }
 
-function parsePositiveSafeInt(val, errorCode, label) {
+export function parsePositiveSafeInt(val, errorCode, label) {
   const n = parseSafeNonNegInt(val, errorCode, label);
   if (n < 1) {
     throw new PackMoldError(errorCode, `${label} must be >= 1`);
@@ -137,7 +152,7 @@ function parsePositiveSafeInt(val, errorCode, label) {
   return n;
 }
 
-function parseBase58Digest(raw, maxLen, errorCode, label) {
+export function parseBase58Digest(raw, maxLen, errorCode, label) {
   if (
     typeof raw !== "string" ||
     raw.length === 0 ||
@@ -161,6 +176,21 @@ function parseCodeSet(raw, label) {
     out.add(item);
   }
   return out;
+}
+
+function parseAsciiMagic4(raw, label) {
+  if (typeof raw !== "string" || raw.length !== 4) {
+    throw new PackMoldError("invalid_wasm_json", `${label} must be 4 ASCII chars`);
+  }
+  const bytes = new Uint8Array(4);
+  for (let i = 0; i < 4; i += 1) {
+    const code = raw.charCodeAt(i);
+    if (code > 0x7f) {
+      throw new PackMoldError("invalid_wasm_json", `${label} must be ASCII`);
+    }
+    bytes[i] = code;
+  }
+  return bytes;
 }
 
 /**
@@ -198,17 +228,7 @@ export function moldKernelLimits(rawJson) {
     "invalid_wasm_json",
     "max_base58_len"
   );
-  if (typeof parsed.nks1_magic !== "string" || parsed.nks1_magic.length !== 4) {
-    throw new PackMoldError("invalid_wasm_json", "nks1_magic must be 4 ASCII chars");
-  }
-  const nks1MagicBytes = new Uint8Array(4);
-  for (let i = 0; i < 4; i += 1) {
-    const code = parsed.nks1_magic.charCodeAt(i);
-    if (code > 0x7f) {
-      throw new PackMoldError("invalid_wasm_json", "nks1_magic must be ASCII");
-    }
-    nks1MagicBytes[i] = code;
-  }
+  const nks1MagicBytes = parseAsciiMagic4(parsed.nks1_magic, "nks1_magic");
   const defaultRequiredK = parsePositiveSafeInt(
     parsed.default_required_k,
     "invalid_wasm_json",
@@ -225,6 +245,83 @@ export function moldKernelLimits(rawJson) {
   const verifyErrorCodes = parseCodeSet(parsed.verify_error_codes, "verify_error_codes");
   const reducerErrorCodes = parseCodeSet(parsed.reducer_error_codes, "reducer_error_codes");
 
+  const filterEpochSize = parsePositiveSafeInt(
+    parsed.filter_epoch_size,
+    "invalid_wasm_json",
+    "filter_epoch_size"
+  );
+  const maxFilterBatchBytes = parsePositiveSafeInt(
+    parsed.max_filter_batch_bytes,
+    "invalid_wasm_json",
+    "max_filter_batch_bytes"
+  );
+  const maxFiltersPerBatch = parsePositiveSafeInt(
+    parsed.max_filters_per_batch,
+    "invalid_wasm_json",
+    "max_filters_per_batch"
+  );
+  const maxWatchlistLen = parsePositiveSafeInt(
+    parsed.max_watchlist_len,
+    "invalid_wasm_json",
+    "max_watchlist_len"
+  );
+  const maxRpcReplyBytes = parsePositiveSafeInt(
+    parsed.max_rpc_reply_bytes,
+    "invalid_wasm_json",
+    "max_rpc_reply_bytes"
+  );
+  const maxGrpcWebTrailersBytes = parsePositiveSafeInt(
+    parsed.max_grpc_web_trailers_bytes,
+    "invalid_wasm_json",
+    "max_grpc_web_trailers_bytes"
+  );
+  const maxGrpcWebResponseBytes = parsePositiveSafeInt(
+    parsed.max_grpc_web_response_bytes,
+    "invalid_wasm_json",
+    "max_grpc_web_response_bytes"
+  );
+  const maxConcurrentTxRounds = parsePositiveSafeInt(
+    parsed.max_concurrent_tx_rounds,
+    "invalid_wasm_json",
+    "max_concurrent_tx_rounds"
+  );
+  const maxTxsPerBlock = parsePositiveSafeInt(
+    parsed.max_txs_per_block,
+    "invalid_wasm_json",
+    "max_txs_per_block"
+  );
+  const maxUpstreams = parsePositiveSafeInt(
+    parsed.max_upstreams,
+    "invalid_wasm_json",
+    "max_upstreams"
+  );
+  const ngf1MagicBytes = parseAsciiMagic4(parsed.ngf1_magic, "ngf1_magic");
+  if (
+    typeof parsed.filter_genesis_prev_hex !== "string" ||
+    !HEX_64_RE.test(parsed.filter_genesis_prev_hex)
+  ) {
+    throw new PackMoldError(
+      "invalid_wasm_json",
+      "filter_genesis_prev_hex must be 64 lowercase hex chars"
+    );
+  }
+  if (
+    typeof parsed.rpc_path_get_block_details !== "string" ||
+    !parsed.rpc_path_get_block_details.startsWith("/")
+  ) {
+    throw new PackMoldError("invalid_wasm_json", "rpc_path_get_block_details must start with /");
+  }
+  if (
+    typeof parsed.rpc_path_get_transaction_details !== "string" ||
+    !parsed.rpc_path_get_transaction_details.startsWith("/")
+  ) {
+    throw new PackMoldError(
+      "invalid_wasm_json",
+      "rpc_path_get_transaction_details must start with /"
+    );
+  }
+  const scannerErrorCodes = parseCodeSet(parsed.scanner_error_codes, "scanner_error_codes");
+
   return Object.freeze({
     maxProofPackBytes,
     maxHeadersPerPack,
@@ -236,6 +333,22 @@ export function moldKernelLimits(rawJson) {
     defaultUpstreamCount,
     verifyErrorCodes,
     reducerErrorCodes,
+    filterEpochSize,
+    maxFilterBatchBytes,
+    maxFiltersPerBatch,
+    maxWatchlistLen,
+    maxRpcReplyBytes,
+    maxGrpcWebTrailersBytes,
+    maxGrpcWebResponseBytes,
+    maxConcurrentTxRounds,
+    maxTxsPerBlock,
+    maxUpstreams,
+    ngf1Magic: parsed.ngf1_magic,
+    ngf1MagicBytes,
+    filterGenesisPrevHex: parsed.filter_genesis_prev_hex,
+    rpcPathGetBlockDetails: parsed.rpc_path_get_block_details,
+    rpcPathGetTransactionDetails: parsed.rpc_path_get_transaction_details,
+    scannerErrorCodes,
   });
 }
 
@@ -699,9 +812,13 @@ async function cancelBodyQuietly(response) {
 
 /**
  * Total single redirect + streaming decompressed byte-cap gate (`TC-07`, `TC-15`).
- * Must be paired with `fetch(..., { redirect: "manual" })`.
+ * Accepts an optional `AbortSignal` to cancel streaming reads promptly on timeout/abort.
  */
-export async function readBoundedResponse(response, maxBytes) {
+export async function readBoundedResponse(response, maxBytes, signal = undefined) {
+  if (signal && signal.aborted) {
+    await cancelBodyQuietly(response);
+    throw new PackMoldError("aborted", "response read aborted");
+  }
   if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
     await cancelBodyQuietly(response);
     throw new PackMoldError("redirect_forbidden", `HTTP redirect refused (status=${response.status})`);
@@ -729,14 +846,35 @@ export async function readBoundedResponse(response, maxBytes) {
     throw new PackMoldError("http_status", "HTTP 200 response has null body");
   }
   const reader = response.body.getReader();
+  const onAbort = () => {
+    reader.cancel("aborted").catch(() => {
+      // Best-effort cancellation on abort.
+    });
+  };
+  if (signal) {
+    signal.addEventListener("abort", onAbort, { once: true });
+  }
   const chunks = [];
   let total = 0;
   try {
     for (;;) {
-      const { done, value } = await reader.read();
-      if (done) {
+      if (signal && signal.aborted) {
+        await reader.cancel("aborted");
+        throw new PackMoldError("aborted", "response read aborted");
+      }
+      let step;
+      try {
+        step = await reader.read();
+      } catch (err) {
+        if (signal && signal.aborted) {
+          throw new PackMoldError("aborted", "response read aborted");
+        }
+        throw err;
+      }
+      if (step.done) {
         break;
       }
+      const value = step.value;
       if (!(value instanceof Uint8Array)) {
         throw new PackMoldError("http_status", "non-Uint8Array chunk from response stream");
       }
@@ -748,6 +886,9 @@ export async function readBoundedResponse(response, maxBytes) {
       chunks.push(value);
     }
   } finally {
+    if (signal) {
+      signal.removeEventListener("abort", onAbort);
+    }
     reader.releaseLock();
   }
   const out = new Uint8Array(total);

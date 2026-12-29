@@ -27,6 +27,7 @@ MANIFEST_FILENAME = "bundle-manifest.json"
 WASM_MAGIC = b"\x00asm\x01\x00\x00\x00"
 WEB_SOURCE_FILES = (
     "client.js",
+    "filters.js",
     "index.js",
     "opfs.js",
     "packs.js",

@@ -35,6 +35,22 @@ const SAMPLE_LIMITS = moldKernelLimits(
       "payload_too_large",
       "header_conflict_with_verified_cache",
     ],
+    filter_epoch_size: 2048,
+    max_filter_batch_bytes: 4 * 1024 * 1024,
+    max_filters_per_batch: 2048,
+    max_watchlist_len: 4096,
+    max_rpc_reply_bytes: 4 * 1024 * 1024,
+    max_grpc_web_trailers_bytes: 8192,
+    max_grpc_web_response_bytes: 4 * 1024 * 1024 + 10 + 8192,
+    max_concurrent_tx_rounds: 4,
+    max_txs_per_block: 10000,
+    max_upstreams: 32,
+    ngf1_magic: "NGF1",
+    filter_genesis_prev_hex: "0".repeat(64),
+    rpc_path_get_block_details: "/nockchain.public.v2.NockchainBlockService/GetBlockDetails",
+    rpc_path_get_transaction_details:
+      "/nockchain.public.v2.NockchainBlockService/GetTransactionDetails",
+    scanner_error_codes: ["block_id_mismatch", "divergence", "unsupported_legacy_pubkey"],
   })
 );
 

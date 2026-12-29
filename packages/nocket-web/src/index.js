@@ -1,6 +1,33 @@
 // Public barrel for `packages/nocket-web/`.
 export { createNocketClient } from "./client.js";
 export {
+  callGrpcWebUnary,
+  composeFilterStatus,
+  DEFAULT_FILTER_FETCH_TIMEOUT_MS,
+  DEFAULT_RPC_TIMEOUT_MS,
+  FILTER_HEAD_MANIFEST_PATH,
+  filterCacheKey,
+  isValidWatchInput,
+  MAX_FILTER_HEAD_JSON_BYTES,
+  MAX_FILTER_INDEX_JSON_BYTES,
+  MAX_INDEX_EPOCHS,
+  MAX_WATCH_INPUT_LEN,
+  moldFilterScanResult,
+  moldHitBlockCommit,
+  moldHitBlockStart,
+  moldIdentityBalances,
+  moldScannerError,
+  moldScannerStatus,
+  parseFilterConfig,
+  parseFilterHeadManifest,
+  parseFilterIndexManifest,
+  parseFilterPath,
+  runFetchFilterHead,
+  runFetchFilterObject,
+  runPrivateFilterScan,
+} from "./filters.js";
+export { createMemoryFilterCacheStore, openFilterCacheStore } from "./opfs.js";
+export {
   assertVerifiedMatchesManifest,
   HEAD_MANIFEST_PATH,
   MANIFEST_NETWORK,
