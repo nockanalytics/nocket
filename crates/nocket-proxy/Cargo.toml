@@ -13,13 +13,22 @@ path = "src/main.rs"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 nocket-core = { path = "../nocket-core" }
 nocket-proto = { path = "../nocket-proto", features = ["native-tonic"] }
 prost = { workspace = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1"
+serde = { workspace = true, features = ["derive"] }
+serde_json = { version = "1", default-features = false, features = ["std"] }
 sha2 = { workspace = true }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 tonic = { workspace = true, features = ["channel", "router", "server", "tls-ring", "tls-webpki-roots"] }
+webpki-roots = "1"
 
 [dev-dependencies]
 nocket-pow = { path = "../nocket-pow" }

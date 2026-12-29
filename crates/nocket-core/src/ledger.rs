@@ -11,6 +11,8 @@
 //!   `Header::tx_ids_root()` and `Header::coinbase_root()` exhaustively.
 
 use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::format;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
@@ -77,6 +79,34 @@ pub enum BalanceStatus {
     },
 }
 
+impl BalanceStatus {
+    /// Canonical JSON encoding shared by WASM and CLI consumers (exact base-10 decimal strings for
+    /// `u128` nick amounts so JS/Python/jq consumers lose zero precision).
+    pub fn to_json(&self) -> String {
+        match *self {
+            Self::Exact { balance_nicks } => {
+                format!("{{\"tag\":\"exact\",\"balance_nicks\":\"{balance_nicks}\"}}")
+            }
+            Self::Bounded {
+                min_nicks,
+                max_nicks: Some(max),
+            } => format!(
+                "{{\"tag\":\"bounded\",\"min_nicks\":\"{min_nicks}\",\"max_nicks\":\"{max}\"}}"
+            ),
+            Self::Bounded {
+                min_nicks,
+                max_nicks: None,
+            } => format!("{{\"tag\":\"bounded\",\"min_nicks\":\"{min_nicks}\",\"max_nicks\":null}}"),
+            Self::Underflow {
+                total_received,
+                exact_spent,
+            } => format!(
+                "{{\"tag\":\"underflow\",\"total_received\":\"{total_received}\",\"exact_spent\":\"{exact_spent}\"}}"
+            ),
+        }
+    }
+}
+
 /// Full local balance summary for a watched `Identity::FirstName`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IdentityBalance {
@@ -89,6 +119,45 @@ pub struct IdentityBalance {
     pub incomplete_coinbase_count: u64,
     pub incomplete_coinbase_heights: Vec<u64>,
     pub status: BalanceStatus,
+}
+
+impl IdentityBalance {
+    /// Single-owner canonical JSON encoding shared by WASM and CLI consumers.
+    pub fn to_json(&self) -> String {
+        let mut amb_json = String::from("[");
+        for (idx, spend) in self.ambiguous_spends.iter().enumerate() {
+            if idx > 0 {
+                amb_json.push(',');
+            }
+            amb_json.push_str(&format!(
+                "{{\"tx_id\":\"{}\",\"height\":\"{}\",\"max_nicks\":\"{}\"}}",
+                spend.tx_id.to_base58(),
+                spend.height,
+                spend.max_nicks,
+            ));
+        }
+        amb_json.push(']');
+
+        let mut inc_json = String::from("[");
+        for (idx, h) in self.incomplete_coinbase_heights.iter().enumerate() {
+            if idx > 0 {
+                inc_json.push(',');
+            }
+            inc_json.push_str(&format!("\"{h}\""));
+        }
+        inc_json.push(']');
+
+        let status_json = self.status.to_json();
+        format!(
+            "{{\"first_name\":\"{}\",\"total_received\":\"{}\",\"exact_spent\":\"{}\",\"ambiguous_count\":\"{}\",\"ambiguous_max_sum\":\"{}\",\"ambiguous_spends\":{amb_json},\"incomplete_coinbase_count\":\"{}\",\"incomplete_coinbase_heights\":{inc_json},\"status\":{status_json}}}",
+            self.first_name.to_base58(),
+            self.total_received,
+            self.exact_spent,
+            self.ambiguous_count,
+            self.ambiguous_max_sum,
+            self.incomplete_coinbase_count,
+        )
+    }
 }
 
 /// Closed fail-closed error enum for [`WatchLedger`].
@@ -476,5 +545,117 @@ impl WatchLedger {
             incomplete_coinbase_heights,
             status,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use alloc::vec;
+
+    use super::*;
+
+    fn test_digest(seed: u64) -> Digest {
+        match Digest::from_belts([seed, seed + 1, seed + 2, seed + 3, seed + 4]) {
+            Ok(d) => d,
+            Err(e) => panic!("valid test digest: {e}"),
+        }
+    }
+
+    #[test]
+    fn identity_balance_to_json_encodes_all_four_statuses_and_large_u128_exactly() {
+        let fn_d = test_digest(10);
+        let tx_d = test_digest(20);
+        // Exceeds JS IEEE-754 2^53 safe integer range (`9_007_199_254_740_991`) and u64::MAX.
+        let huge_nicks: u128 = 18_446_744_073_709_551_616 + 123_456_789;
+        let fn_b58 = fn_d.to_base58();
+        let tx_b58 = tx_d.to_base58();
+
+        let exact = IdentityBalance {
+            first_name: fn_d,
+            total_received: huge_nicks,
+            exact_spent: 100,
+            ambiguous_count: 0,
+            ambiguous_max_sum: 0,
+            ambiguous_spends: Vec::new(),
+            incomplete_coinbase_count: 0,
+            incomplete_coinbase_heights: Vec::new(),
+            status: BalanceStatus::Exact {
+                balance_nicks: huge_nicks - 100,
+            },
+        };
+        assert_eq!(
+            exact.to_json(),
+            format!(
+                "{{\"first_name\":\"{fn_b58}\",\"total_received\":\"{huge_nicks}\",\"exact_spent\":\"100\",\"ambiguous_count\":\"0\",\"ambiguous_max_sum\":\"0\",\"ambiguous_spends\":[],\"incomplete_coinbase_count\":\"0\",\"incomplete_coinbase_heights\":[],\"status\":{{\"tag\":\"exact\",\"balance_nicks\":\"{}\"}}}}",
+                huge_nicks - 100,
+            )
+        );
+
+        let bounded_range = IdentityBalance {
+            first_name: fn_d,
+            total_received: 500,
+            exact_spent: 50,
+            ambiguous_count: 1,
+            ambiguous_max_sum: 200,
+            ambiguous_spends: vec![AmbiguousSpend {
+                tx_id: tx_d,
+                height: 40_960,
+                max_nicks: 200,
+            }],
+            incomplete_coinbase_count: 0,
+            incomplete_coinbase_heights: Vec::new(),
+            status: BalanceStatus::Bounded {
+                min_nicks: 250,
+                max_nicks: Some(450),
+            },
+        };
+        assert_eq!(
+            bounded_range.to_json(),
+            format!(
+                "{{\"first_name\":\"{fn_b58}\",\"total_received\":\"500\",\"exact_spent\":\"50\",\"ambiguous_count\":\"1\",\"ambiguous_max_sum\":\"200\",\"ambiguous_spends\":[{{\"tx_id\":\"{tx_b58}\",\"height\":\"40960\",\"max_nicks\":\"200\"}}],\"incomplete_coinbase_count\":\"0\",\"incomplete_coinbase_heights\":[],\"status\":{{\"tag\":\"bounded\",\"min_nicks\":\"250\",\"max_nicks\":\"450\"}}}}"
+            )
+        );
+
+        let bounded_lower = IdentityBalance {
+            first_name: fn_d,
+            total_received: 100,
+            exact_spent: 0,
+            ambiguous_count: 0,
+            ambiguous_max_sum: 0,
+            ambiguous_spends: Vec::new(),
+            incomplete_coinbase_count: 2,
+            incomplete_coinbase_heights: vec![10, 11],
+            status: BalanceStatus::Bounded {
+                min_nicks: 100,
+                max_nicks: None,
+            },
+        };
+        assert_eq!(
+            bounded_lower.to_json(),
+            format!(
+                "{{\"first_name\":\"{fn_b58}\",\"total_received\":\"100\",\"exact_spent\":\"0\",\"ambiguous_count\":\"0\",\"ambiguous_max_sum\":\"0\",\"ambiguous_spends\":[],\"incomplete_coinbase_count\":\"2\",\"incomplete_coinbase_heights\":[\"10\",\"11\"],\"status\":{{\"tag\":\"bounded\",\"min_nicks\":\"100\",\"max_nicks\":null}}}}"
+            )
+        );
+
+        let underflow = IdentityBalance {
+            first_name: fn_d,
+            total_received: 25,
+            exact_spent: 900,
+            ambiguous_count: 0,
+            ambiguous_max_sum: 0,
+            ambiguous_spends: Vec::new(),
+            incomplete_coinbase_count: 0,
+            incomplete_coinbase_heights: Vec::new(),
+            status: BalanceStatus::Underflow {
+                total_received: 25,
+                exact_spent: 900,
+            },
+        };
+        assert_eq!(
+            underflow.to_json(),
+            format!(
+                "{{\"first_name\":\"{fn_b58}\",\"total_received\":\"25\",\"exact_spent\":\"900\",\"ambiguous_count\":\"0\",\"ambiguous_max_sum\":\"0\",\"ambiguous_spends\":[],\"incomplete_coinbase_count\":\"0\",\"incomplete_coinbase_heights\":[],\"status\":{{\"tag\":\"underflow\",\"total_received\":\"25\",\"exact_spent\":\"900\"}}}}"
+            )
+        );
     }
 }
