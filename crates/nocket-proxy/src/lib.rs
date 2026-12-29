@@ -11,6 +11,7 @@
 
 pub mod config;
 pub mod driver;
+pub mod filters;
 pub mod reencode;
 pub mod server;
 pub mod transport;

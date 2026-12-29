@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::{Parser, Subcommand};
+use nocket_core::filter::MAX_FILTER_BATCH_BYTES;
 use nocket_core::quorum::DEFAULT_MAX_HEIGHT_SKEW;
 use nocket_core::reducer::{
     concat_header_packs, pack_verified_pages, PackPagesError, PackedProofPack,
@@ -31,6 +32,10 @@ use nocket_proxy::config::{
     DEFAULT_MAX_SKEW_RETRIES, DEFAULT_RPC_TIMEOUT_SECS,
 };
 use nocket_proxy::driver::VaneDriver;
+use nocket_proxy::filters::{
+    build_filter_batch_from_driver, encode_lower_hex, sha256_hex, verify_filter_batch_bytes,
+    BuildFiltersPlan, VerifyFiltersPlan,
+};
 use nocket_proxy::server::VerifyingProxyServer;
 use sha2::{Digest as _, Sha256};
 use tokio::net::TcpListener;
@@ -118,6 +123,46 @@ enum Command {
         #[arg(required = true)]
         packs: Vec<PathBuf>,
     },
+    /// Fetch quorum-verified blocks and transactions over `[--from, --to]` and write a canonical
+    /// `NGF1` compact block filter batch with `FILT-02` `FilterHeader` commitment.
+    BuildFilters {
+        /// First block height (inclusive).
+        #[arg(long)]
+        from: u64,
+        /// Last block height (inclusive, span `1..=MAX_FILTERS_PER_BATCH`).
+        #[arg(long)]
+        to: u64,
+        /// Destination path for the canonical `NGF1` filter batch file.
+        #[arg(long)]
+        out: PathBuf,
+        /// Previous 64-lowercase-hex `FilterHeader` (defaults to `GENESIS_PREV` only when `--from 0`;
+        /// required when `--from > 0` so callers never accidentally chain from zeros).
+        #[arg(long = "prev-header")]
+        prev_header: Option<String>,
+        /// Emit canonical single-line JSON metadata to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Offline-verify a local `NGF1` compact block filter batch and optional `FilterHeader` chain.
+    VerifyFilters {
+        /// Path to a local `NGF1` filter batch file (capped at `MAX_FILTER_BATCH_BYTES`).
+        path: PathBuf,
+        /// Previous 64-lowercase-hex `FilterHeader` (defaults to `GENESIS_PREV` when `first_height == 0`).
+        #[arg(long = "prev-header")]
+        prev_header: Option<String>,
+        /// Expected final 64-lowercase-hex `FilterHeader` after chaining all filters in the batch.
+        #[arg(long = "expected-end-header")]
+        expected_end_header: Option<String>,
+        /// Expected first block height in the batch.
+        #[arg(long = "expected-first-height")]
+        expected_first_height: Option<u64>,
+        /// Expected last block height in the batch.
+        #[arg(long = "expected-last-height")]
+        expected_last_height: Option<u64>,
+        /// Emit canonical single-line JSON metadata to stdout.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run a local loopback-only verifying gRPC proxy for `nockchain-wallet` and local clients.
     Serve {
         /// Loopback listen address (`127.0.0.1:<port>` or `[::1]:<port>`).
@@ -130,20 +175,19 @@ enum Command {
 enum PackReadError {
     OpenFailed,
     NotRegularFile,
-    TooLarge,
+    TooLarge { max_bytes: usize },
     ReadFailed,
 }
 
 impl fmt::Display for PackReadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::OpenFailed => write!(f, "failed to open proof-pack file"),
-            Self::NotRegularFile => write!(f, "proof-pack path must be a regular file"),
-            Self::TooLarge => write!(
-                f,
-                "proof-pack file exceeds MAX_PROOF_PACK_BYTES ({MAX_PROOF_PACK_BYTES} bytes)"
-            ),
-            Self::ReadFailed => write!(f, "failed reading proof-pack file"),
+            Self::OpenFailed => write!(f, "failed to open input file"),
+            Self::NotRegularFile => write!(f, "input path must be a regular file"),
+            Self::TooLarge { max_bytes } => {
+                write!(f, "input file exceeds size limit ({max_bytes} bytes)")
+            }
+            Self::ReadFailed => write!(f, "failed reading input file"),
         }
     }
 }
@@ -160,7 +204,7 @@ fn read_bounded_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, PackReadE
         .read_to_end(&mut buf)
         .map_err(|_| PackReadError::ReadFailed)?;
     if buf.len() > max_bytes {
-        return Err(PackReadError::TooLarge);
+        return Err(PackReadError::TooLarge { max_bytes });
     }
     Ok(buf)
 }
@@ -202,10 +246,9 @@ impl fmt::Display for PackIoError {
                     "--out must not point to an existing symlink, directory, or non-regular file"
                 )
             }
-            Self::InputRead(idx, PackReadError::TooLarge) => write!(
-                f,
-                "page file #{idx} exceeds MAX_VERIFY_PAGE_BYTES ({MAX_VERIFY_PAGE_BYTES} bytes)"
-            ),
+            Self::InputRead(idx, PackReadError::TooLarge { max_bytes }) => {
+                write!(f, "page file #{idx} exceeds size limit ({max_bytes} bytes)")
+            }
             Self::InputRead(idx, err) => write!(f, "page file #{idx}: {err}"),
             Self::CumulativeInputTooLarge => write!(
                 f,
@@ -224,8 +267,8 @@ impl fmt::Display for PackIoError {
     }
 }
 
-/// Validate `--out` before running expensive PoW verification and return its normalized parent dir.
-fn validate_pack_out_path(out: &Path) -> Result<PathBuf, PackIoError> {
+/// Validate `--out` before running expensive work and return its normalized parent directory.
+fn validate_out_path(out: &Path) -> Result<PathBuf, PackIoError> {
     if out.file_name().is_none() {
         return Err(PackIoError::InvalidOutPath);
     }
@@ -299,20 +342,6 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[usize::from(b >> 4)] as char);
-        out.push(HEX[usize::from(b & 0x0f)] as char);
-    }
-    out
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    encode_hex(&Sha256::digest(bytes))
-}
-
 fn unpredictable_temp_name(attempt: u32) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -325,11 +354,11 @@ fn unpredictable_temp_name(attempt: u32) -> String {
     h.update(seq.to_le_bytes());
     h.update(nanos.to_le_bytes());
     let digest = h.finalize();
-    let suffix = encode_hex(&digest[..8]);
-    format!(".nocket-pack-{suffix}.tmp")
+    let suffix = encode_lower_hex(&digest[..8]);
+    format!(".nocket-tmp-{suffix}")
 }
 
-fn atomic_write_pack(parent: &Path, out: &Path, bytes: &[u8]) -> Result<(), PackIoError> {
+fn atomic_write_file(parent: &Path, out: &Path, bytes: &[u8]) -> Result<(), PackIoError> {
     let mut opened = None;
     for attempt in 0..MAX_TEMP_CREATE_ATTEMPTS {
         let tmp_path = parent.join(unpredictable_temp_name(attempt));
@@ -397,7 +426,7 @@ fn write_and_report_pack(
     packed: &PackedProofPack,
     headline: &str,
 ) -> ExitCode {
-    if let Err(err) = atomic_write_pack(parent, out, &packed.bytes) {
+    if let Err(err) = atomic_write_file(parent, out, &packed.bytes) {
         eprintln!("error: {err}");
         return ExitCode::from(2);
     }
@@ -422,7 +451,7 @@ fn write_and_report_pack(
 }
 
 fn run_pack_command(out: &Path, json: bool, page_paths: &[PathBuf]) -> ExitCode {
-    let parent = match validate_pack_out_path(out) {
+    let parent = match validate_out_path(out) {
         Ok(p) => p,
         Err(err) => {
             eprintln!("error: {err}");
@@ -458,7 +487,7 @@ fn run_pack_command(out: &Path, json: bool, page_paths: &[PathBuf]) -> ExitCode 
 }
 
 fn run_concat_packs_command(out: &Path, json: bool, pack_paths: &[PathBuf]) -> ExitCode {
-    let parent = match validate_pack_out_path(out) {
+    let parent = match validate_out_path(out) {
         Ok(p) => p,
         Err(err) => {
             eprintln!("error: {err}");
@@ -488,6 +517,127 @@ fn run_concat_packs_command(out: &Path, json: bool, pack_paths: &[PathBuf]) -> E
         &packed,
         "Concatenated & continuity-checked (framing/work only; inputs assumed pre-verified)",
     )
+}
+
+fn run_verify_filters_command(
+    path: &Path,
+    prev_header: Option<&str>,
+    expected_end_header: Option<&str>,
+    expected_first_height: Option<u64>,
+    expected_last_height: Option<u64>,
+    json: bool,
+) -> ExitCode {
+    let plan = match VerifyFiltersPlan::new(
+        prev_header,
+        expected_end_header,
+        expected_first_height,
+        expected_last_height,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return err.exit_code();
+        }
+    };
+    let bytes = match read_bounded_file(path, MAX_FILTER_BATCH_BYTES) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let verified = match verify_filter_batch_bytes(&bytes, plan) {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return err.exit_code();
+        }
+    };
+    if json {
+        println!("{}", verified.to_json());
+    } else {
+        println!("Filter batch: Verified (canonical NGF1)");
+        println!(
+            "Range: #{}..=#{} (count={}, elements={})",
+            verified.first_height, verified.last_height, verified.count, verified.total_elements
+        );
+        if let Some(chain) = verified.header_chain {
+            println!("Prev FilterHeader: {}", chain.prev.to_hex());
+            println!("End FilterHeader: {}", chain.end.to_hex());
+        }
+        println!("Tip block ID: {}", verified.tip_block_id.to_base58());
+        println!("Bytes: {}", verified.byte_len);
+        println!("SHA-256: {}", verified.sha256);
+    }
+    ExitCode::SUCCESS
+}
+
+struct RpcFlags<'a> {
+    endpoints: &'a [String],
+    quorum: Option<usize>,
+    max_skew: u64,
+    timeout_secs: u64,
+}
+
+async fn run_build_filters_command(
+    rpc: &RpcFlags<'_>,
+    from: u64,
+    to: u64,
+    out: &Path,
+    prev_header: Option<&str>,
+    json: bool,
+) -> ExitCode {
+    let plan = match BuildFiltersPlan::new(from, to, prev_header) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return err.exit_code();
+        }
+    };
+    let parent = match validate_out_path(out) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let (driver, _) = match build_driver(rpc.endpoints, rpc.quorum, rpc.max_skew, rpc.timeout_secs)
+    {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let built = match build_filter_batch_from_driver(&driver, plan).await {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return err.exit_code();
+        }
+    };
+    if let Err(err) = atomic_write_file(&parent, out, &built.bytes) {
+        eprintln!("error: {err}");
+        return ExitCode::from(2);
+    }
+    if json {
+        println!("{}", built.descriptor.to_json());
+    } else {
+        println!("Filter batch: Built & written (canonical NGF1)");
+        println!(
+            "Range: #{}..=#{} (count={}, elements={})",
+            built.descriptor.first_height,
+            built.descriptor.last_height,
+            built.descriptor.count,
+            built.descriptor.total_elements
+        );
+        println!("Prev FilterHeader: {}", built.header_chain.prev.to_hex());
+        println!("End FilterHeader: {}", built.header_chain.end.to_hex());
+        println!(
+            "Tip block ID: {}",
+            built.descriptor.tip_block_id.to_base58()
+        );
+        println!("Bytes: {}", built.descriptor.byte_len);
+        println!("SHA-256: {}", built.descriptor.sha256);
+    }
+    ExitCode::SUCCESS
 }
 
 fn parse_block_selector(raw: &str) -> Result<BlockSelector, &'static str> {
@@ -611,6 +761,39 @@ async fn run(cli: Cli) -> ExitCode {
         Command::Pack { out, json, pages } => return run_pack_command(&out, json, &pages),
         Command::ConcatPacks { out, json, packs } => {
             return run_concat_packs_command(&out, json, &packs);
+        }
+        Command::VerifyFilters {
+            path,
+            prev_header,
+            expected_end_header,
+            expected_first_height,
+            expected_last_height,
+            json,
+        } => {
+            return run_verify_filters_command(
+                &path,
+                prev_header.as_deref(),
+                expected_end_header.as_deref(),
+                expected_first_height,
+                expected_last_height,
+                json,
+            );
+        }
+        Command::BuildFilters {
+            from,
+            to,
+            out,
+            prev_header,
+            json,
+        } => {
+            let rpc = RpcFlags {
+                endpoints: &endpoints,
+                quorum,
+                max_skew,
+                timeout_secs,
+            };
+            return run_build_filters_command(&rpc, from, to, &out, prev_header.as_deref(), json)
+                .await;
         }
         _ => match build_driver(&endpoints, quorum, max_skew, timeout_secs) {
             Ok(v) => v,
@@ -772,7 +955,10 @@ async fn run(cli: Cli) -> ExitCode {
                 }
             }
         }
-        Command::Pack { .. } | Command::ConcatPacks { .. } => ExitCode::from(2),
+        Command::Pack { .. }
+        | Command::ConcatPacks { .. }
+        | Command::BuildFilters { .. }
+        | Command::VerifyFilters { .. } => ExitCode::from(2),
         Command::Serve { listen } => {
             let listen_addr = match ListenAddr::parse(&listen) {
                 Ok(addr) => addr,
@@ -865,42 +1051,47 @@ mod tests {
         }
         let res = read_bounded_pack_file(&oversized_path);
         let _ = std::fs::remove_file(&oversized_path);
-        assert_eq!(res, Err(PackReadError::TooLarge));
+        assert_eq!(
+            res,
+            Err(PackReadError::TooLarge {
+                max_bytes: MAX_PROOF_PACK_BYTES
+            })
+        );
     }
 
     #[test]
-    fn pack_out_validation_handles_bare_filenames_and_refuses_bad_targets() {
+    fn out_path_validation_handles_bare_filenames_and_refuses_bad_targets() {
         assert_eq!(
-            validate_pack_out_path(Path::new("tail.npk1")),
+            validate_out_path(Path::new("tail.npk1")),
             Ok(PathBuf::from("."))
         );
         assert_eq!(
-            validate_pack_out_path(Path::new("/")),
+            validate_out_path(Path::new("/")),
             Err(PackIoError::InvalidOutPath)
         );
         assert_eq!(
-            validate_pack_out_path(Path::new(".")),
+            validate_out_path(Path::new(".")),
             Err(PackIoError::InvalidOutPath)
         );
         assert_eq!(
-            validate_pack_out_path(Path::new("..")),
+            validate_out_path(Path::new("..")),
             Err(PackIoError::InvalidOutPath)
         );
         assert_eq!(
-            validate_pack_out_path(&std::env::temp_dir()),
+            validate_out_path(&std::env::temp_dir()),
             Err(PackIoError::OutTargetForbidden)
         );
         let missing_parent = std::env::temp_dir()
             .join(format!("nocket_no_such_dir_{}", std::process::id()))
             .join("out.npk1");
         assert_eq!(
-            validate_pack_out_path(&missing_parent),
+            validate_out_path(&missing_parent),
             Err(PackIoError::OutParentNotDir)
         );
     }
 
     #[test]
-    fn atomic_write_pack_writes_bytes_and_leaves_zero_temp_files() {
+    fn atomic_write_file_writes_bytes_and_leaves_zero_temp_files() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -914,7 +1105,7 @@ mod tests {
         }
         let out = dir.join("pack.npk1");
         let payload = b"NPK1\x01\x00\x00\x00test-payload";
-        assert_eq!(atomic_write_pack(&dir, &out, payload), Ok(()));
+        assert_eq!(atomic_write_file(&dir, &out, payload), Ok(()));
         let read_back = match fs::read(&out) {
             Ok(b) => b,
             Err(e) => panic!("read written pack: {e}"),
