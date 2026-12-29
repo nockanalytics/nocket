@@ -1,9 +1,10 @@
 // Main-thread Nocket browser controller with Web Locks multi-tab leader election and
 // `BroadcastChannel` status fanout / command forwarding.
 
+import { isValidWatchInput, parseFilterConfig } from "./filters.js";
 import { parseMirrorOrigin, parsePollConfig, parseSameOriginWorkerUrl } from "./packs.js";
 
-const VALID_FOLLOWER_CMDS = new Set(["sync_now", "pause", "resume", "reset"]);
+const VALID_FOLLOWER_CMDS = new Set(["sync_now", "pause", "resume", "reset", "filter_scan_now"]);
 
 function initialClientStatus(mirrorOrigin, role) {
   return Object.freeze({
@@ -18,7 +19,26 @@ function initialClientStatus(mirrorOrigin, role) {
     lastCheckedAtMs: null,
     restoredFromOpfs: false,
     error: null,
+    filterStatus: null,
   });
+}
+
+function serializeFiltersForWorker(parsedFilters) {
+  if (parsedFilters === null) {
+    return undefined;
+  }
+  const out = {
+    filterMirrorOrigin: parsedFilters.filterMirrorOrigin,
+    rpcOrigins: [...parsedFilters.rpcOrigins],
+    requiredK: parsedFilters.requiredK,
+  };
+  if (parsedFilters.expectedFirstHeight !== null) {
+    out.expectedFirstHeight = parsedFilters.expectedFirstHeight;
+  }
+  if (parsedFilters.watchlist !== undefined) {
+    out.watchlist = [...parsedFilters.watchlist];
+  }
+  return out;
 }
 
 /**
@@ -45,14 +65,20 @@ export function createNocketClient(options) {
   const mirrorOrigin = parseMirrorOrigin(options.mirrorOrigin);
   const workerUrl = parseSameOriginWorkerUrl(options.workerUrl, baseHref);
   const poll = parsePollConfig(options.poll);
+  const parsedFilters =
+    options.filters !== undefined && options.filters !== null
+      ? parseFilterConfig(options.filters, mirrorOrigin, null)
+      : null;
+  const filterConfigKey = parsedFilters ? parsedFilters.filterConfigKey : null;
+  const defaultLockSuffix = filterConfigKey === null ? mirrorOrigin : `${mirrorOrigin}:${filterConfigKey}`;
   const lockName =
     typeof options.lockName === "string" && options.lockName.length > 0
       ? options.lockName
-      : `nocket:leader:v1:${mirrorOrigin}`;
+      : `nocket:leader:v1:${defaultLockSuffix}`;
   const channelName =
     typeof options.channelName === "string" && options.channelName.length > 0
       ? options.channelName
-      : `nocket:status:v1:${mirrorOrigin}`;
+      : `nocket:status:v1:${defaultLockSuffix}`;
 
   const listeners = new Set();
   let started = false;
@@ -111,7 +137,18 @@ export function createNocketClient(options) {
       postToWorker({ type: cmdType });
       return;
     }
-    broadcast({ kind: "cmd", mirrorOrigin, cmd: cmdType });
+    broadcast({ kind: "cmd", mirrorOrigin, filterConfigKey, cmd: cmdType });
+  }
+
+  function sendFilterCommand(cmdType, payload) {
+    if (!started || destroyed) {
+      return;
+    }
+    if (role === "leader" && worker !== null) {
+      postToWorker({ type: cmdType, ...payload });
+      return;
+    }
+    broadcast({ kind: "cmd", mirrorOrigin, filterConfigKey, cmd: cmdType, ...payload });
   }
 
   function spawnLeaderWorker() {
@@ -131,7 +168,7 @@ export function createNocketClient(options) {
       lastWorkerStatus = msg.status;
       const composed = composeStatus(msg.status, "leader");
       emit(composed);
-      broadcast({ kind: "status", mirrorOrigin, snapshot: msg.status });
+      broadcast({ kind: "status", mirrorOrigin, filterConfigKey, snapshot: msg.status });
     });
     worker.addEventListener("error", (err) => {
       if (destroyed) {
@@ -152,12 +189,18 @@ export function createNocketClient(options) {
           code: "wasm_init_failed",
           detail: err?.message || "worker crashed",
         }),
+        filterStatus: currentStatus.filterStatus,
       });
       lastWorkerStatus = failedWorkerStatus;
       emit(composeStatus(failedWorkerStatus, "leader"));
-      broadcast({ kind: "status", mirrorOrigin, snapshot: failedWorkerStatus });
+      broadcast({ kind: "status", mirrorOrigin, filterConfigKey, snapshot: failedWorkerStatus });
     });
-    postToWorker({ type: "start", mirrorOrigin, poll });
+    const startMsg = { type: "start", mirrorOrigin, poll };
+    const workerFilters = serializeFiltersForWorker(parsedFilters);
+    if (workerFilters !== undefined) {
+      startMsg.filters = workerFilters;
+    }
+    postToWorker(startMsg);
   }
 
   function setupBroadcastChannel() {
@@ -170,18 +213,34 @@ export function createNocketClient(options) {
         return;
       }
       const msg = event.data;
-      if (!msg || typeof msg !== "object" || msg.mirrorOrigin !== mirrorOrigin) {
+      if (
+        !msg ||
+        typeof msg !== "object" ||
+        msg.mirrorOrigin !== mirrorOrigin ||
+        msg.filterConfigKey !== filterConfigKey
+      ) {
         return;
       }
       if (msg.kind === "hello" && role === "leader") {
         if (lastWorkerStatus !== null) {
-          broadcast({ kind: "status", mirrorOrigin, snapshot: lastWorkerStatus });
+          broadcast({ kind: "status", mirrorOrigin, filterConfigKey, snapshot: lastWorkerStatus });
         }
         return;
       }
       if (msg.kind === "cmd" && role === "leader") {
         if (typeof msg.cmd === "string" && VALID_FOLLOWER_CMDS.has(msg.cmd)) {
           postToWorker({ type: msg.cmd });
+        } else if (
+          (msg.cmd === "filter_add_watch" || msg.cmd === "filter_remove_watch") &&
+          isValidWatchInput(msg.firstName)
+        ) {
+          postToWorker({ type: msg.cmd, firstName: msg.firstName });
+        } else if (
+          msg.cmd === "filter_set_watchlist" &&
+          Array.isArray(msg.firstNames) &&
+          msg.firstNames.every((s) => isValidWatchInput(s))
+        ) {
+          postToWorker({ type: "filter_set_watchlist", firstNames: [...msg.firstNames] });
         }
         return;
       }
@@ -211,7 +270,7 @@ export function createNocketClient(options) {
     }
 
     // Request latest snapshot immediately in case another tab is already leader.
-    broadcast({ kind: "hello", mirrorOrigin });
+    broadcast({ kind: "hello", mirrorOrigin, filterConfigKey });
 
     lockAbort = new AbortController();
     navigator.locks
@@ -268,6 +327,13 @@ export function createNocketClient(options) {
     pause: () => sendCommand("pause"),
     resume: () => sendCommand("resume"),
     reset: () => sendCommand("reset"),
+    addWatchFirstName: (firstName) => sendFilterCommand("filter_add_watch", { firstName }),
+    removeWatchFirstName: (firstName) => sendFilterCommand("filter_remove_watch", { firstName }),
+    setWatchlist: (firstNames) =>
+      sendFilterCommand("filter_set_watchlist", {
+        firstNames: Array.isArray(firstNames) ? [...firstNames] : firstNames,
+      }),
+    scanFiltersNow: () => sendCommand("filter_scan_now"),
     getStatus: () => currentStatus,
     subscribe(listener) {
       listeners.add(listener);

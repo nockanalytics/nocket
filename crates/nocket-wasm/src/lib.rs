@@ -1,29 +1,69 @@
 #![no_std]
 
-//! Thin `wasm-bindgen` browser vane over `nocket-core` (`TC-01`, `TC-02`, `TC-03`, `TC-09`).
+//! Thin `wasm-bindgen` browser vane over `nocket-core`.
 //!
 //! Zero `fetch`, zero OPFS, zero DOM/Worker I/O, and zero hand-written `unsafe`: all business
-//! logic lives in `#[forbid(unsafe_code)] mod vane;`.
+//! logic lives in `#[forbid(unsafe_code)]` submodules (`vane` and `filters`).
 
 extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use nocket_core::Header;
 use wasm_bindgen::prelude::*;
 
+/// Generate both an exhaustive `const fn` error-code mapper and its exported `&[&str]` catalog
+/// from a single table so new enum variants cannot drift from `kernel_limits_json()`.
+macro_rules! error_code_table {
+    (
+        $vis:vis $const_name:ident, $fn_vis:vis $fn_name:ident, $ty:ty => {
+            $( $pat:pat => $code:literal, )+
+        }
+    ) => {
+        $vis const $const_name: &[&str] = &[ $( $code ),+ ];
+
+        $fn_vis const fn $fn_name(err: &$ty) -> &'static str {
+            match err {
+                $( $pat => $code, )+
+            }
+        }
+    };
+}
+
+#[forbid(unsafe_code)]
+mod filters;
 #[forbid(unsafe_code)]
 mod vane;
 
+pub use filters::{
+    encode_get_block_details_request as vane_encode_get_block_details_request,
+    encode_get_transaction_details_request as vane_encode_get_transaction_details_request,
+    scanner_error_codes, unwrap_grpc_web_unary, ScannerError, ScannerOwnError, VaneFilterScanner,
+    MAX_CONCURRENT_TX_ROUNDS, MAX_GRPC_WEB_RESPONSE_BYTES, MAX_GRPC_WEB_TRAILERS_BYTES,
+};
 pub use vane::{
     kernel_limits_json as vane_kernel_limits_json, NocketVane, VaneError, VanePackPlan,
 };
 
-/// Export authoritative kernel limits, `NKS1` magic, default policy, and closed error-code
-/// catalogs as canonical JSON so browser vanes never maintain shadow copies.
+/// Export authoritative kernel limits, `NKS1`/`NGF1` magic, default policy, gRPC paths, and
+/// closed error-code catalogs as canonical JSON so browser vanes never maintain shadow copies.
 #[wasm_bindgen(js_name = kernelLimitsJson)]
 pub fn kernel_limits_json() -> String {
     vane::kernel_limits_json()
+}
+
+/// Encode a canonical gRPC-Web framed `GetBlockDetailsRequest { height }`.
+#[wasm_bindgen(js_name = encodeGetBlockDetailsRequest)]
+pub fn encode_get_block_details_request(height: u64) -> Vec<u8> {
+    filters::encode_get_block_details_request(height)
+}
+
+/// Encode a canonical gRPC-Web framed `GetTransactionDetailsRequest { tx_id }`.
+#[wasm_bindgen(js_name = encodeGetTransactionDetailsRequest)]
+pub fn encode_get_transaction_details_request(tx_id_b58: &str) -> Result<Vec<u8>, JsValue> {
+    filters::encode_get_transaction_details_request(tx_id_b58)
+        .map_err(|err| JsValue::from_str(&err.to_json()))
 }
 
 /// Continuity-checked `NPK1` pack handle for slicing canonical 1-block packs across workers.
@@ -51,6 +91,12 @@ impl NocketPackPlan {
 #[wasm_bindgen]
 pub struct NocketWasm {
     inner: NocketVane,
+}
+
+impl NocketWasm {
+    pub(crate) fn verified_header(&self, height: u64) -> Option<&Header> {
+        self.inner.verified_header(height)
+    }
 }
 
 #[wasm_bindgen]
@@ -97,5 +143,221 @@ impl NocketWasm {
     #[wasm_bindgen(js_name = verifiedHeaderCount)]
     pub fn verified_header_count(&self) -> u32 {
         self.inner.verified_header_count()
+    }
+}
+
+/// Stateful browser private filter scanner & local `WatchLedger` handle.
+#[wasm_bindgen]
+pub struct NocketFilterScanner {
+    inner: VaneFilterScanner,
+}
+
+impl Default for NocketFilterScanner {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[wasm_bindgen]
+impl NocketFilterScanner {
+    #[wasm_bindgen(constructor)]
+    pub fn new() -> Self {
+        Self {
+            inner: VaneFilterScanner::new(),
+        }
+    }
+
+    #[wasm_bindgen(js_name = addWatchFirstName)]
+    pub fn add_watch_first_name(&mut self, first_name_b58: &str) -> Result<String, JsValue> {
+        self.inner
+            .add_watch_first_name(first_name_b58)
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = removeWatchFirstName)]
+    pub fn remove_watch_first_name(&mut self, first_name_b58: &str) -> Result<String, JsValue> {
+        self.inner
+            .remove_watch_first_name(first_name_b58)
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = setWatchlist)]
+    pub fn set_watchlist(&mut self, entries: Vec<String>) -> Result<String, JsValue> {
+        self.inner
+            .set_watchlist(&entries)
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = watchlistJson)]
+    pub fn watchlist_json(&self) -> String {
+        self.inner.watchlist_json()
+    }
+
+    #[wasm_bindgen(js_name = scanFilterBatch)]
+    pub fn scan_filter_batch(
+        &mut self,
+        bytes: &[u8],
+        prev_filter_header_hex: &str,
+        expected_end_filter_header_hex: &str,
+        expected_first_height: u64,
+        expected_last_height: u64,
+        verifier: &NocketWasm,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .scan_filter_batch(
+                bytes,
+                prev_filter_header_hex,
+                expected_end_filter_header_hex,
+                expected_first_height,
+                expected_last_height,
+                |h| verifier.verified_header(h),
+            )
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = markBatchScanned)]
+    pub fn mark_batch_scanned(&mut self, first_height: u64) -> Result<(), JsValue> {
+        self.inner
+            .mark_batch_scanned(first_height)
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = abortPendingBatch)]
+    pub fn abort_pending_batch(&mut self) -> u32 {
+        self.inner.abort_pending_batch()
+    }
+
+    #[wasm_bindgen(js_name = finalizeScan)]
+    pub fn finalize_scan(
+        &mut self,
+        first_height: u64,
+        tip_height: u64,
+        tip_block_id_b58: &str,
+        tip_filter_header_hex: &str,
+        verifier: &NocketWasm,
+    ) -> Result<(), JsValue> {
+        self.inner
+            .finalize_scan(
+                first_height,
+                tip_height,
+                tip_block_id_b58,
+                tip_filter_header_hex,
+                |h| verifier.verified_header(h),
+            )
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = beginHitBlock)]
+    pub fn begin_hit_block(
+        &mut self,
+        height: u64,
+        expected_block_id_b58: &str,
+        required_k: u16,
+        upstream_count: u16,
+    ) -> Result<(), JsValue> {
+        self.inner
+            .begin_hit_block(height, expected_block_id_b58, required_k, upstream_count)
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = pushBlockDetailsFrame)]
+    pub fn push_block_details_frame(
+        &mut self,
+        upstream_id: u16,
+        grpc_web_bytes: &[u8],
+        http_grpc_status_ok: bool,
+    ) -> Result<(), JsValue> {
+        self.inner
+            .push_block_details_frame(upstream_id, grpc_web_bytes, http_grpc_status_ok)
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = pushBlockDetailsFailure)]
+    pub fn push_block_details_failure(
+        &mut self,
+        upstream_id: u16,
+        is_timeout: bool,
+    ) -> Result<(), JsValue> {
+        self.inner
+            .push_block_details_failure(upstream_id, is_timeout)
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = finalizeBlockDetails)]
+    pub fn finalize_block_details(&mut self) -> Result<String, JsValue> {
+        self.inner
+            .finalize_block_details()
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = pushTxDetailsFrame)]
+    pub fn push_tx_details_frame(
+        &mut self,
+        tx_index: u32,
+        upstream_id: u16,
+        grpc_web_bytes: &[u8],
+        http_grpc_status_ok: bool,
+    ) -> Result<(), JsValue> {
+        self.inner
+            .push_tx_details_frame(tx_index, upstream_id, grpc_web_bytes, http_grpc_status_ok)
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = pushTxDetailsFailure)]
+    pub fn push_tx_details_failure(
+        &mut self,
+        tx_index: u32,
+        upstream_id: u16,
+        is_timeout: bool,
+    ) -> Result<(), JsValue> {
+        self.inner
+            .push_tx_details_failure(tx_index, upstream_id, is_timeout)
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = finalizeTxDetails)]
+    pub fn finalize_tx_details(&mut self, tx_index: u32) -> Result<(), JsValue> {
+        self.inner
+            .finalize_tx_details(tx_index)
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = commitHitBlock)]
+    pub fn commit_hit_block(&mut self, verifier: &NocketWasm) -> Result<String, JsValue> {
+        self.inner
+            .commit_hit_block(|h| verifier.verified_header(h))
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = abortHitBlock)]
+    pub fn abort_hit_block(&mut self) {
+        self.inner.abort_hit_block();
+    }
+
+    #[wasm_bindgen(js_name = rollbackFrom)]
+    pub fn rollback_from(&mut self, from_height: u64) -> u32 {
+        self.inner.rollback_from(from_height)
+    }
+
+    #[wasm_bindgen(js_name = appliedBlockCount)]
+    pub fn applied_block_count(&self) -> u32 {
+        self.inner.applied_block_count()
+    }
+
+    #[wasm_bindgen(js_name = hasAppliedBlock)]
+    pub fn has_applied_block(&self, height: u64, block_id_b58: &str) -> Result<bool, JsValue> {
+        self.inner
+            .has_applied_block(height, block_id_b58)
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = balancesJson)]
+    pub fn balances_json(&self) -> String {
+        self.inner.balances_json()
+    }
+
+    #[wasm_bindgen(js_name = statusJson)]
+    pub fn status_json(&self) -> String {
+        self.inner.status_json()
     }
 }

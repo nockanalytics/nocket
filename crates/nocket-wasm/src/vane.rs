@@ -10,44 +10,43 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use nocket_core::filter::{
+    FilterHeader, FILTER_EPOCH_SIZE, MAX_FILTERS_PER_BATCH, MAX_FILTER_BATCH_BYTES,
+    MAX_WATCHLIST_LEN, NGF1_MAGIC,
+};
 use nocket_core::quorum::{KofN, KofNError, SkewPolicy, UpstreamId, MAX_UPSTREAMS};
 use nocket_core::reducer::{
     reduce, Card, Event, KernelState, PackPlanError, PackVerifyPlan, ReducerError, RequestId,
     SaveError, MAX_HEADERS_PER_PACK, MAX_PROOF_PACK_BYTES, MAX_SAVE_BYTES, NKS1_MAGIC,
 };
-use nocket_core::{BigNum, Header, ProofKind, VerifyError, MAX_BASE58_LEN};
+use nocket_core::rpc::{RpcKind, MAX_RPC_REPLY_BYTES};
+use nocket_core::{BigNum, Header, ProofKind, VerifyError, MAX_BASE58_LEN, MAX_TXS_PER_BLOCK};
+
+use crate::filters::{
+    scanner_error_codes, MAX_CONCURRENT_TX_ROUNDS, MAX_GRPC_WEB_RESPONSE_BYTES,
+    MAX_GRPC_WEB_TRAILERS_BYTES,
+};
 
 /// Default single-mirror attested-pack policy owned by `nocket-wasm` (`TC-02`).
 pub const DEFAULT_REQUIRED_K: u16 = 1;
 pub const DEFAULT_UPSTREAM_COUNT: u16 = 1;
-
-/// Generate both the exhaustive `const fn` mapper and its exported `&[&str]` catalog from one
-/// single table so new enum variants cannot drift from `kernel_limits_json()`.
-macro_rules! error_code_table {
-    (
-        $const_name:ident, $fn_name:ident, $ty:ty => {
-            $( $pat:pat => $code:literal, )+
-        }
-    ) => {
-        pub const $const_name: &[&str] = &[ $( $code ),+ ];
-
-        const fn $fn_name(err: &$ty) -> &'static str {
-            match err {
-                $( $pat => $code, )+
-            }
-        }
-    };
-}
 
 /// Export authoritative kernel bounds, default policy, `NKS1` magic, and closed error-code
 /// catalogs so browser vanes never maintain shadow copies (`TC-02`, `TC-12`).
 pub fn kernel_limits_json() -> String {
     let magic = core::str::from_utf8(NKS1_MAGIC)
         .unwrap_or_else(|_| unreachable!("NKS1_MAGIC is valid ASCII"));
+    let ngf1_magic = core::str::from_utf8(NGF1_MAGIC)
+        .unwrap_or_else(|_| unreachable!("NGF1_MAGIC is valid ASCII"));
+    let filter_genesis_prev_hex = FilterHeader::GENESIS_PREV.to_hex();
+    let rpc_path_get_block_details = RpcKind::GetBlockDetails.grpc_path();
+    let rpc_path_get_transaction_details = RpcKind::GetTransactionDetails.grpc_path();
     let verify_codes = format_json_str_array(VERIFY_ERROR_CODES);
     let reducer_codes = format_json_str_array(REDUCER_ERROR_CODES);
+    let derived_scanner_codes = scanner_error_codes();
+    let scanner_codes = format_json_str_array(&derived_scanner_codes);
     format!(
-        "{{\"max_proof_pack_bytes\":{MAX_PROOF_PACK_BYTES},\"max_headers_per_pack\":{MAX_HEADERS_PER_PACK},\"max_save_bytes\":{MAX_SAVE_BYTES},\"max_base58_len\":{MAX_BASE58_LEN},\"nks1_magic\":\"{magic}\",\"default_required_k\":{DEFAULT_REQUIRED_K},\"default_upstream_count\":{DEFAULT_UPSTREAM_COUNT},\"verify_error_codes\":{verify_codes},\"reducer_error_codes\":{reducer_codes}}}"
+        "{{\"max_proof_pack_bytes\":{MAX_PROOF_PACK_BYTES},\"max_headers_per_pack\":{MAX_HEADERS_PER_PACK},\"max_save_bytes\":{MAX_SAVE_BYTES},\"max_base58_len\":{MAX_BASE58_LEN},\"nks1_magic\":\"{magic}\",\"default_required_k\":{DEFAULT_REQUIRED_K},\"default_upstream_count\":{DEFAULT_UPSTREAM_COUNT},\"verify_error_codes\":{verify_codes},\"reducer_error_codes\":{reducer_codes},\"filter_epoch_size\":{FILTER_EPOCH_SIZE},\"max_filter_batch_bytes\":{MAX_FILTER_BATCH_BYTES},\"max_filters_per_batch\":{MAX_FILTERS_PER_BATCH},\"max_watchlist_len\":{MAX_WATCHLIST_LEN},\"max_rpc_reply_bytes\":{MAX_RPC_REPLY_BYTES},\"max_grpc_web_trailers_bytes\":{MAX_GRPC_WEB_TRAILERS_BYTES},\"max_grpc_web_response_bytes\":{MAX_GRPC_WEB_RESPONSE_BYTES},\"max_concurrent_tx_rounds\":{MAX_CONCURRENT_TX_ROUNDS},\"max_txs_per_block\":{MAX_TXS_PER_BLOCK},\"max_upstreams\":{MAX_UPSTREAMS},\"ngf1_magic\":\"{ngf1_magic}\",\"filter_genesis_prev_hex\":\"{filter_genesis_prev_hex}\",\"rpc_path_get_block_details\":\"{rpc_path_get_block_details}\",\"rpc_path_get_transaction_details\":\"{rpc_path_get_transaction_details}\",\"scanner_error_codes\":{scanner_codes}}}"
     )
 }
 
@@ -159,6 +158,11 @@ impl NocketVane {
     pub fn verified_header_count(&self) -> u32 {
         u32::try_from(self.state_ref().verified_header_count())
             .unwrap_or_else(|_| unreachable!("verified_header_count <= MAX_CACHED_HEADERS"))
+    }
+
+    /// Peek the verified header cached at `height`, if present.
+    pub(crate) fn verified_header(&self, height: u64) -> Option<&Header> {
+        self.state_ref().verified_header(height)
     }
 
     /// Peek the current verified tip as a canonical JSON object, or `None` if unverified.
@@ -291,15 +295,13 @@ fn format_tip_json(header: &Header, verified_header_count: u32) -> String {
     )
 }
 
-const fn kofn_error_code(err: &KofNError) -> &'static str {
-    match err {
-        KofNError::ZeroQuorum => "zero_quorum",
-        KofNError::EmptyUpstreams => "empty_upstreams",
-        KofNError::QuorumExceedsUpstreams => "quorum_exceeds_upstreams",
-        KofNError::TooManyUpstreams => "too_many_upstreams",
-        KofNError::DuplicateUpstream(_) => "duplicate_upstream",
-    }
-}
+error_code_table!(pub(crate) KOFN_ERROR_CODES, pub(crate) kofn_error_code, KofNError => {
+    KofNError::ZeroQuorum => "zero_quorum",
+    KofNError::EmptyUpstreams => "empty_upstreams",
+    KofNError::QuorumExceedsUpstreams => "quorum_exceeds_upstreams",
+    KofNError::TooManyUpstreams => "too_many_upstreams",
+    KofNError::DuplicateUpstream(_) => "duplicate_upstream",
+});
 
 const fn save_error_code(err: &SaveError) -> &'static str {
     match err {
@@ -323,7 +325,7 @@ const fn save_error_code(err: &SaveError) -> &'static str {
     }
 }
 
-error_code_table!(REDUCER_ERROR_CODES, reducer_error_code, ReducerError => {
+error_code_table!(pub REDUCER_ERROR_CODES, reducer_error_code, ReducerError => {
     ReducerError::WatchlistTooLarge => "watchlist_too_large",
     ReducerError::InvalidIdentity(_) => "invalid_identity",
     ReducerError::DuplicateRequestId(_) => "duplicate_request_id",
@@ -342,7 +344,7 @@ error_code_table!(REDUCER_ERROR_CODES, reducer_error_code, ReducerError => {
     ReducerError::HeaderConflictWithVerifiedCache { .. } => "header_conflict_with_verified_cache",
 });
 
-error_code_table!(VERIFY_ERROR_CODES, verify_error_code, VerifyError => {
+error_code_table!(pub VERIFY_ERROR_CODES, verify_error_code, VerifyError => {
     VerifyError::BeltOutOfField(_) => "belt_out_of_field",
     VerifyError::InvalidBase58Digest => "invalid_base58_digest",
     VerifyError::NonCanonicalBigNum => "non_canonical_bignum",
@@ -430,6 +432,26 @@ mod tests {
         assert!(json.contains("\"nks1_magic\":\"NKS1\""));
         assert!(json.contains("\"default_required_k\":1"));
         assert!(json.contains("\"default_upstream_count\":1"));
+        assert!(json.contains("\"filter_epoch_size\":2048"));
+        assert!(json.contains("\"max_filter_batch_bytes\":4194304"));
+        assert!(json.contains("\"max_filters_per_batch\":2048"));
+        assert!(json.contains("\"max_watchlist_len\":4096"));
+        assert!(json.contains("\"max_rpc_reply_bytes\":4194304"));
+        assert!(json.contains("\"max_grpc_web_trailers_bytes\":8192"));
+        assert!(json.contains("\"max_grpc_web_response_bytes\":4202506"));
+        assert!(json.contains("\"max_concurrent_tx_rounds\":4"));
+        assert!(json.contains("\"max_txs_per_block\":10000"));
+        assert!(json.contains("\"max_upstreams\":32"));
+        assert!(json.contains("\"ngf1_magic\":\"NGF1\""));
+        assert!(json.contains(
+            "\"filter_genesis_prev_hex\":\"0000000000000000000000000000000000000000000000000000000000000000\""
+        ));
+        assert!(json.contains(
+            "\"rpc_path_get_block_details\":\"/nockchain.public.v2.NockchainBlockService/GetBlockDetails\""
+        ));
+        assert!(json.contains(
+            "\"rpc_path_get_transaction_details\":\"/nockchain.public.v2.NockchainBlockService/GetTransactionDetails\""
+        ));
 
         assert_eq!(REDUCER_ERROR_CODES.len(), 16);
         assert_eq!(VERIFY_ERROR_CODES.len(), 55);
@@ -443,6 +465,22 @@ mod tests {
             assert!(!VERIFY_ERROR_CODES[i + 1..].contains(a));
             assert!(json.contains(&format!("\"{a}\"")));
         }
+
+        // `scanner_error_codes()` is derived directly from compile-time-exhaustive
+        // `error_code_table!` tables over all 5 error enums (zero second hand-maintained catalog).
+        let derived_scanner = scanner_error_codes();
+        assert!(!derived_scanner.is_empty());
+        for (i, a) in derived_scanner.iter().enumerate() {
+            assert!(!a.is_empty());
+            assert!(!derived_scanner[i + 1..].contains(a));
+            assert!(json.contains(&format!("\"{a}\"")));
+        }
+        assert!(derived_scanner.contains(&kofn_error_code(&KofNError::ZeroQuorum)));
+        assert!(derived_scanner.contains(&"unsupported_legacy_pubkey"));
+        assert!(derived_scanner.contains(&"block_id_mismatch"));
+        assert!(derived_scanner.contains(&"divergence"));
+        assert!(derived_scanner.contains(&"grpc_web_error_status"));
+
         assert!(
             REDUCER_ERROR_CODES.contains(&reducer_error_code(&ReducerError::DisconnectedProofPack))
         );

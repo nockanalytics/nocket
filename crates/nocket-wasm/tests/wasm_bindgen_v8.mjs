@@ -21,7 +21,13 @@ if (!pkgDir || !packsDir) {
 }
 
 const require = createRequire(import.meta.url);
-const { NocketWasm } = require(path.resolve(pkgDir, "nocket_wasm.js"));
+const {
+  encodeGetBlockDetailsRequest,
+  encodeGetTransactionDetailsRequest,
+  kernelLimitsJson,
+  NocketFilterScanner,
+  NocketWasm,
+} = require(path.resolve(pkgDir, "nocket_wasm.js"));
 
 const wasmBytes = readFileSync(path.resolve(pkgDir, "nocket_wasm_bg.wasm"));
 const jsBytes = readFileSync(path.resolve(pkgDir, "nocket_wasm.js"));
@@ -35,6 +41,9 @@ const pack3 = readFileSync(path.resolve(packsDir, "pack3.npk1"));
 const packV5StarkTamper = readFileSync(
   path.resolve(packsDir, "pack_v5_stark_tamper.npk1")
 );
+const filter292Only = readFileSync(path.resolve(packsDir, "filter_206292_only.ngf1"));
+const rpcBlock292 = readFileSync(path.resolve(packsDir, "rpc_block_206292.bin"));
+const filtersMeta = JSON.parse(readFileSync(path.resolve(packsDir, "filters_e2e.json"), "utf8"));
 
 function assertThrowsJsonCode(fn, expectedCode, label) {
   let caught = null;
@@ -226,6 +235,109 @@ vane.free();
     code: "disconnected_proof_pack",
   });
   planner.free();
+}
+
+// 10. Private filter scanner (NocketFilterScanner) + gRPC-Web encoders on real mainnet #206,292.
+{
+  const limits = JSON.parse(kernelLimitsJson());
+  assert.equal(limits.filter_epoch_size, 2048);
+  assert.equal(limits.ngf1_magic, "NGF1");
+  assert.equal(
+    limits.rpc_path_get_block_details,
+    "/nockchain.public.v2.NockchainBlockService/GetBlockDetails"
+  );
+  assert.equal(
+    limits.rpc_path_get_transaction_details,
+    "/nockchain.public.v2.NockchainBlockService/GetTransactionDetails"
+  );
+  assert.ok(Array.isArray(limits.scanner_error_codes) && limits.scanner_error_codes.length === 81);
+
+  assert.deepEqual(
+    Array.from(encodeGetBlockDetailsRequest(0n)),
+    [0x00, 0x00, 0x00, 0x00, 0x02, 0x08, 0x00]
+  );
+  const txReq = encodeGetTransactionDetailsRequest(filtersMeta.tx_receive_id);
+  assert.equal(txReq[0], 0x00);
+  assert.ok(txReq.length > 5);
+  assertThrowsJsonCode(
+    () => encodeGetTransactionDetailsRequest("not-base58!"),
+    "invalid_base58_digest",
+    "invalid tx_id in request encoder"
+  );
+
+  const verifier = new NocketWasm(1, 1);
+  const v292 = JSON.parse(verifier.pokeProofPack(30, pack292));
+  assert.equal(v292.tag, "verified");
+
+  const scanner = new NocketFilterScanner();
+  const initialStatus = JSON.parse(scanner.statusJson());
+  assert.deepEqual(initialStatus, {
+    first_height: null,
+    tip_height: null,
+    tip_block_id: null,
+    tip_filter_header: null,
+    header_bound_count: 0,
+    applied_block_count: 0,
+    watchlist: [],
+    balances: [],
+  });
+
+  // Refuse invalid digest.
+  assertThrowsJsonCode(
+    () => scanner.addWatchFirstName("invalid-0OIl"),
+    "invalid_base58_digest",
+    "invalid first_name digest"
+  );
+
+  const wl = JSON.parse(scanner.addWatchFirstName(filtersMeta.fund_first_name));
+  assert.deepEqual(wl, [filtersMeta.fund_first_name]);
+
+  const scanRes = JSON.parse(
+    scanner.scanFilterBatch(
+      filter292Only,
+      filtersMeta.genesis_prev,
+      filtersMeta.single_206292_end,
+      206292n,
+      206292n,
+      verifier
+    )
+  );
+  assert.equal(scanRes.header_bound_count, 1);
+  assert.deepEqual(scanRes.hit_heights, ["206292"]);
+  assert.equal(scanRes.already_scanned, false);
+
+  scanner.beginHitBlock(206292n, scanRes.hit_block_ids[0], 2, 2);
+  scanner.pushBlockDetailsFrame(0, rpcBlock292, false);
+  scanner.pushBlockDetailsFrame(1, rpcBlock292, false);
+  const start = JSON.parse(scanner.finalizeBlockDetails());
+  assert.deepEqual(start.tx_ids, []);
+
+  const commit = JSON.parse(scanner.commitHitBlock(verifier));
+  assert.equal(commit.header_verified, true);
+  assert.equal(commit.applied_block_count, 1);
+
+  scanner.markBatchScanned(206292n);
+  scanner.finalizeScan(
+    206292n,
+    206292n,
+    scanRes.tip_block_id,
+    filtersMeta.single_206292_end,
+    verifier
+  );
+
+  const finalStatus = JSON.parse(scanner.statusJson());
+  assert.equal(finalStatus.first_height, "206292");
+  assert.equal(finalStatus.tip_height, "206292");
+  assert.equal(finalStatus.header_bound_count, 1);
+  assert.equal(finalStatus.applied_block_count, 1);
+  assert.equal(finalStatus.balances.length, 1);
+  assert.deepEqual(finalStatus.balances[0].status, {
+    tag: "exact",
+    balance_nicks: "20132659",
+  });
+
+  scanner.free();
+  verifier.free();
 }
 
 const elapsedMs = performance.now() - t0;
