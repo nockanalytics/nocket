@@ -9,6 +9,7 @@
 //!   in [`reencode`] (zero raw-bytes passthrough).
 //! - Depends on `nocket-core` and `nocket-proto` only; never imports `nocket-pow` directly.
 
+pub mod checkpoints;
 pub mod config;
 pub mod driver;
 pub mod filter_mirror;
