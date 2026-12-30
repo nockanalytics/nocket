@@ -35,13 +35,15 @@ use nocket_core::{Digest, Header, VerifyError};
 use tokio::task::JoinSet;
 
 use crate::config::{
-    VaneConfig, MAX_CLI_BALANCE_NOTES, MAX_CLI_BALANCE_PAGES, STATUS_BLOCKS_LIMIT,
+    EndpointUrl, VaneConfig, MAX_CLI_BALANCE_NOTES, MAX_CLI_BALANCE_PAGES, STATUS_BLOCKS_LIMIT,
 };
+use crate::privacy::AttemptSchedule;
 use crate::transport::{
     encode_broadcast_request, encode_read_rpc_request, TransportConfigError, UpstreamClient,
 };
 
-const SKEW_RETRY_BACKOFF: Duration = Duration::from_millis(200);
+/// Base backoff duration between retries on transient `HeightSkew`.
+pub const SKEW_RETRY_BACKOFF: Duration = Duration::from_millis(200);
 
 /// Quorum-verified full balance across all fetched pages of a single snapshot.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -560,6 +562,10 @@ impl Drop for PendingDrainGuard<'_> {
 pub struct VaneDriver {
     cell: Mutex<KernelCell>,
     clients: Arc<[UpstreamClient]>,
+    endpoints: Vec<EndpointUrl>,
+    upstream_ids: Vec<UpstreamId>,
+    connect_timeout: Duration,
+    rpc_timeout: Duration,
     upstream_count: usize,
     required_quorum: usize,
     skew_retries: usize,
@@ -579,6 +585,10 @@ impl VaneDriver {
         }
         let upstream_count = config.k_of_n().n();
         let required_quorum = config.k_of_n().k();
+        let endpoints = config.endpoints().to_vec();
+        let upstream_ids = config.k_of_n().upstreams().to_vec();
+        let connect_timeout = config.connect_timeout();
+        let rpc_timeout = config.rpc_timeout();
         let kernel = KernelState::init(config.k_of_n().clone(), config.skew_policy());
         Ok(Self {
             cell: Mutex::new(KernelCell {
@@ -587,6 +597,10 @@ impl VaneDriver {
                 session_epoch,
             }),
             clients: Arc::from(clients),
+            endpoints,
+            upstream_ids,
+            connect_timeout,
+            rpc_timeout,
             upstream_count,
             required_quorum,
             skew_retries: config.skew_retries(),
@@ -608,6 +622,26 @@ impl VaneDriver {
 
     pub const fn required_quorum(&self) -> usize {
         self.required_quorum
+    }
+
+    pub fn endpoints(&self) -> &[EndpointUrl] {
+        &self.endpoints
+    }
+
+    pub fn upstream_ids(&self) -> &[UpstreamId] {
+        &self.upstream_ids
+    }
+
+    pub const fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
+    }
+
+    pub const fn rpc_timeout(&self) -> Duration {
+        self.rpc_timeout
+    }
+
+    pub const fn skew_retries(&self) -> usize {
+        self.skew_retries
     }
 
     pub fn active_request_count(&self) -> usize {
@@ -644,7 +678,14 @@ impl VaneDriver {
     async fn execute_query_once(
         &self,
         query: ReadRpc<Option<PageCursorId>>,
+        schedule: Option<&AttemptSchedule>,
     ) -> Result<QueryResult, DriverError> {
+        if let Some(sched) = schedule {
+            if !sched.matches_upstream_ids(&self.upstream_ids) {
+                return Err(DriverError::UnexpectedOutcome);
+            }
+        }
+
         let (request_id, start_cards) =
             self.start_step(|request_id| Event::StartQuery { request_id, query });
 
@@ -686,42 +727,81 @@ impl VaneDriver {
             let Some(client) = self.clients.get(usize::from(upstream.0)).cloned() else {
                 return Err(DriverError::UnexpectedOutcome);
             };
+            let upstream_slots = match schedule {
+                None => None,
+                Some(sched) => {
+                    let Some(slots) = sched.get(upstream).cloned() else {
+                        return Err(DriverError::UnexpectedOutcome);
+                    };
+                    Some(slots)
+                }
+            };
             join_set.spawn(async move {
-                let res = client.call_raw(rpc_kind, req_bytes).await;
+                let res = match upstream_slots {
+                    None => client.call_raw(rpc_kind, req_bytes).await,
+                    Some(slots) => {
+                        for decoy in slots.before_real() {
+                            if !decoy.delay().is_zero() {
+                                tokio::time::sleep(decoy.delay()).await;
+                            }
+                            let _ = client.call_raw(rpc_kind, decoy.req_bytes().to_vec()).await;
+                        }
+                        if !slots.real_delay().is_zero() {
+                            tokio::time::sleep(slots.real_delay()).await;
+                        }
+                        let real_res = client.call_raw(rpc_kind, req_bytes).await;
+                        for decoy in slots.after_real() {
+                            if !decoy.delay().is_zero() {
+                                tokio::time::sleep(decoy.delay()).await;
+                            }
+                            let _ = client.call_raw(rpc_kind, decoy.req_bytes().to_vec()).await;
+                        }
+                        real_res
+                    }
+                };
                 (upstream, rpc_kind, res)
             });
         }
 
         let mut resolved: Option<Result<QueryResult, DriverError>> = None;
+        let drain_all_cohorts = schedule.is_some();
 
         while let Some(joined) = join_set.join_next().await {
             match joined {
                 Ok((upstream, rpc, res)) => {
                     guard.mark_done(upstream);
-                    let event = match res {
-                        Ok(bytes) => Event::ProtoFrame {
-                            request_id,
-                            upstream,
-                            rpc,
-                            bytes,
-                        },
-                        Err(failure) => Event::UpstreamFailed {
-                            request_id,
-                            upstream,
-                            failure,
-                        },
-                    };
-                    if let Some(outcome) = extract_query_card(self.step(event), request_id) {
-                        resolved = Some(outcome);
-                        break;
+                    if resolved.is_none() {
+                        let event = match res {
+                            Ok(bytes) => Event::ProtoFrame {
+                                request_id,
+                                upstream,
+                                rpc,
+                                bytes,
+                            },
+                            Err(failure) => Event::UpstreamFailed {
+                                request_id,
+                                upstream,
+                                failure,
+                            },
+                        };
+                        if let Some(outcome) = extract_query_card(self.step(event), request_id) {
+                            resolved = Some(outcome);
+                            if !drain_all_cohorts {
+                                break;
+                            }
+                        }
                     }
                 }
                 Err(_join_err) => {
-                    let cards = guard.drain_remaining_collect();
-                    if let Some(outcome) = extract_query_card(cards, request_id) {
-                        resolved = Some(outcome);
+                    if resolved.is_none() {
+                        let cards = guard.drain_remaining_collect();
+                        if let Some(outcome) = extract_query_card(cards, request_id) {
+                            resolved = Some(outcome);
+                        }
                     }
-                    break;
+                    if !drain_all_cohorts {
+                        break;
+                    }
                 }
             }
         }
@@ -739,11 +819,14 @@ impl VaneDriver {
         let mut attempt = 0usize;
         loop {
             let result = self
-                .execute_query_once(ReadRpc::GetBlocks {
-                    limit,
-                    max_bytes,
-                    page,
-                })
+                .execute_query_once(
+                    ReadRpc::GetBlocks {
+                        limit,
+                        max_bytes,
+                        page,
+                    },
+                    None,
+                )
                 .await?;
             match result {
                 QueryResult::Blocks {
@@ -764,6 +847,42 @@ impl VaneDriver {
         }
     }
 
+    /// Execute one `WalletGetBalance` page attempt through the single `execute_query_once` loop,
+    /// optionally wrapped in a validated per-attempt [`AttemptSchedule`].
+    pub async fn execute_balance_attempt(
+        &self,
+        selector: Identity,
+        limit: u32,
+        max_bytes: u64,
+        page: Option<PageCursorId>,
+        schedule: Option<&AttemptSchedule>,
+    ) -> Result<
+        (
+            QuorumValue<nocket_core::rpc::BalanceSnapshot>,
+            Option<PageCursorId>,
+        ),
+        DriverError,
+    > {
+        let result = self
+            .execute_query_once(
+                ReadRpc::WalletGetBalance {
+                    selector,
+                    limit,
+                    max_bytes,
+                    page,
+                },
+                schedule,
+            )
+            .await?;
+        match result {
+            QueryResult::Balance {
+                outcome,
+                next_cursor,
+            } => unwrap_quorum(outcome).map(|qv| (qv, next_cursor)),
+            _ => Err(DriverError::UnexpectedOutcome),
+        }
+    }
+
     /// Fetch one quorum-verified `WalletGetBalance` page, retrying transient `HeightSkew` ONLY on page 1.
     pub async fn balance_page(
         &self,
@@ -780,29 +899,18 @@ impl VaneDriver {
     > {
         let mut attempt = 0usize;
         loop {
-            let result = self
-                .execute_query_once(ReadRpc::WalletGetBalance {
-                    selector,
-                    limit,
-                    max_bytes,
-                    page,
-                })
-                .await?;
-            match result {
-                QueryResult::Balance {
-                    outcome,
-                    next_cursor,
-                } => match unwrap_quorum(outcome) {
-                    Ok(qv) => return Ok((qv, next_cursor)),
-                    Err(DriverError::HeightSkew(_))
-                        if page.is_none() && attempt < self.skew_retries =>
-                    {
-                        attempt += 1;
-                        tokio::time::sleep(SKEW_RETRY_BACKOFF).await;
-                    }
-                    Err(err) => return Err(err),
-                },
-                _ => return Err(DriverError::UnexpectedOutcome),
+            match self
+                .execute_balance_attempt(selector, limit, max_bytes, page, None)
+                .await
+            {
+                Ok(res) => return Ok(res),
+                Err(DriverError::HeightSkew(_))
+                    if page.is_none() && attempt < self.skew_retries =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(SKEW_RETRY_BACKOFF).await;
+                }
+                Err(err) => return Err(err),
             }
         }
     }
@@ -819,7 +927,7 @@ impl VaneDriver {
         selector: BlockSelector,
     ) -> Result<QuorumValue<BlockDetails>, DriverError> {
         let result = self
-            .execute_query_once(ReadRpc::GetBlockDetails { selector })
+            .execute_query_once(ReadRpc::GetBlockDetails { selector }, None)
             .await?;
         match result {
             QueryResult::BlockDetails(outcome) => unwrap_quorum(outcome),
@@ -833,7 +941,7 @@ impl VaneDriver {
         tx_id: Digest,
     ) -> Result<QuorumValue<TxLookup<TxBlockRef>>, DriverError> {
         let result = self
-            .execute_query_once(ReadRpc::GetTransactionBlock { tx_id })
+            .execute_query_once(ReadRpc::GetTransactionBlock { tx_id }, None)
             .await?;
         match result {
             QueryResult::TransactionBlock(outcome) => unwrap_quorum(outcome),
@@ -844,7 +952,7 @@ impl VaneDriver {
     /// Fetch quorum-verified transaction details (`GetTransactionDetails`).
     pub async fn tx(&self, tx_id: Digest) -> Result<QuorumValue<TxLookup<TxDetails>>, DriverError> {
         let result = self
-            .execute_query_once(ReadRpc::GetTransactionDetails { tx_id })
+            .execute_query_once(ReadRpc::GetTransactionDetails { tx_id }, None)
             .await?;
         match result {
             QueryResult::TransactionDetails(outcome) => unwrap_quorum(outcome),
@@ -855,7 +963,7 @@ impl VaneDriver {
     /// Fetch quorum-verified mempool acceptance status (`TransactionAccepted`).
     pub async fn tx_accepted(&self, tx_id: Digest) -> Result<QuorumValue<bool>, DriverError> {
         let result = self
-            .execute_query_once(ReadRpc::TransactionAccepted { tx_id })
+            .execute_query_once(ReadRpc::TransactionAccepted { tx_id }, None)
             .await?;
         match result {
             QueryResult::TransactionAccepted(outcome) => unwrap_quorum(outcome),

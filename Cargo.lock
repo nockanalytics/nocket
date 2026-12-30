@@ -788,6 +788,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "clap",
+ "getrandom 0.4.4",
  "http",
  "http-body-util",
  "hyper",
