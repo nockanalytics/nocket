@@ -14,17 +14,27 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use nocket_core::checkpoint::{Checkpoint, CheckpointBinding};
 use nocket_core::filter::{
     decode_filter_batch, verify_filter_header_chain, FilterError, FilterHeader, FILTER_EPOCH_SIZE,
     MAX_WATCHLIST_LEN,
 };
 use nocket_core::ledger::{IdentityBalance, LedgerError, WatchLedger, MAX_APPLIED_HIT_BLOCKS};
-use nocket_core::reducer::{MAX_CACHED_HEADERS, MAX_HEADERS_PER_PACK, MAX_PROOF_PACK_BYTES};
+use nocket_core::reducer::{MAX_HEADERS_PER_PACK, MAX_PROOF_PACK_BYTES};
 use nocket_core::rpc::{
     BlockDetails, BlockSelector, CoinbaseSplit, Identity, SchnorrPubkey, TxDetails,
     TxDetailsPayload, TxLookup,
 };
-use nocket_core::Digest;
+use nocket_core::{Digest, Header};
+
+use crate::checkpoints::{
+    bind_scan_headers_against_checkpoint, format_scan_checkpoint_json,
+    load_verified_checkpoint_file, precheck_and_order_packs,
+    validate_scan_first_height_against_checkpoint, verify_hit_block_against_checkpoint,
+    verify_scan_batch_against_checkpoint, verify_scan_batch_descriptors_against_checkpoint,
+    verify_scan_head_against_checkpoint, CheckpointCliError, CheckpointPinPlan,
+    ScanCheckpointSummary,
+};
 
 use crate::config::{ConfigError, EndpointUrl};
 use crate::driver::{DriverError, VaneDriver};
@@ -192,10 +202,12 @@ pub struct ScanPlan {
     expected_tip_filter_header: Option<FilterHeader>,
     cache: CachePlan,
     proof_packs: Vec<PathBuf>,
+    checkpoint: Option<CheckpointPinPlan>,
 }
 
 impl ScanPlan {
     /// Validate all `nocket scan` arguments before touching network or disk.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         raw_first_names: &[String],
         raw_mirror: &str,
@@ -203,6 +215,8 @@ impl ScanPlan {
         expected_tip_filter_header_hex: Option<&str>,
         cache: CachePlan,
         proof_packs: Vec<PathBuf>,
+        checkpoint_path: Option<PathBuf>,
+        expected_checkpoint_id_hex: Option<&str>,
     ) -> Result<Self, ScanError> {
         if raw_first_names.is_empty() {
             return Err(ScanError::EmptyWatchlist);
@@ -248,6 +262,9 @@ impl ScanPlan {
             }
         }
 
+        let checkpoint = CheckpointPinPlan::new(checkpoint_path, expected_checkpoint_id_hex)
+            .map_err(ScanError::Checkpoint)?;
+
         Ok(Self {
             watchlist,
             mirror,
@@ -255,6 +272,7 @@ impl ScanPlan {
             expected_tip_filter_header,
             cache,
             proof_packs,
+            checkpoint,
         })
     }
 
@@ -280,6 +298,10 @@ impl ScanPlan {
 
     pub fn proof_packs(&self) -> &[PathBuf] {
         &self.proof_packs
+    }
+
+    pub fn checkpoint(&self) -> Option<&CheckpointPinPlan> {
+        self.checkpoint.as_ref()
     }
 }
 
@@ -313,6 +335,7 @@ pub struct ScanReport {
     pub header_bound_hits: usize,
     pub rpc_quorum_k: usize,
     pub rpc_upstreams: usize,
+    pub checkpoint: Option<ScanCheckpointSummary>,
     pub balances: Vec<IdentityScanEntry>,
 }
 
@@ -378,8 +401,13 @@ impl ScanReport {
         }
         balances_json.push(']');
 
+        let checkpoint_json = match &self.checkpoint {
+            None => String::from("null"),
+            Some(cp) => format_scan_checkpoint_json(cp),
+        };
+
         format!(
-            "{{\"schema_version\":1,\"filter_mirror\":{},\"first_height\":{},\"first_height_pinned\":{},\"tip_height\":{},\"tip_block_id\":\"{}\",\"tip_filter_header\":\"{}\",\"epochs_total\":{},\"epochs_cached\":{},\"epochs_fetched\":{},\"tail_fetched\":{},\"filters_scanned\":{},\"filter_hits\":{},\"false_positives\":{},\"hit_blocks_applied\":{},\"header_bound_hits\":{},\"rpc_quorum_k\":{},\"rpc_upstreams\":{},\"balances\":{balances_json}}}",
+            "{{\"schema_version\":1,\"filter_mirror\":{},\"first_height\":{},\"first_height_pinned\":{},\"tip_height\":{},\"tip_block_id\":\"{}\",\"tip_filter_header\":\"{}\",\"epochs_total\":{},\"epochs_cached\":{},\"epochs_fetched\":{},\"tail_fetched\":{},\"filters_scanned\":{},\"filter_hits\":{},\"false_positives\":{},\"hit_blocks_applied\":{},\"header_bound_hits\":{},\"rpc_quorum_k\":{},\"rpc_upstreams\":{},\"checkpoint\":{checkpoint_json},\"balances\":{balances_json}}}",
             encode_json_string(&self.filter_mirror),
             self.first_height,
             self.first_height_pinned,
@@ -428,7 +456,9 @@ pub enum ScanError {
     InvalidProofPackPath,
     ProofPackRead(usize, FileReadError),
     ProofPackCumulativeTooLarge,
-    TooManyProofPackHeaders,
+
+    // Single-owner checkpoint validation / verification errors (exit 2 or 4)
+    Checkpoint(CheckpointCliError),
 
     // Exit 3 (Divergence) or 4 (other quorum/skew/verify failures)
     Driver(DriverError),
@@ -490,8 +520,8 @@ impl ScanError {
             | Self::TooManyProofPacks
             | Self::InvalidProofPackPath
             | Self::ProofPackRead(_, _)
-            | Self::ProofPackCumulativeTooLarge
-            | Self::TooManyProofPackHeaders => ExitCode::from(2),
+            | Self::ProofPackCumulativeTooLarge => ExitCode::from(2),
+            Self::Checkpoint(err) => err.exit_code(),
             Self::Driver(err) => err.exit_code(),
             Self::MirrorHttp(_)
             | Self::MirrorMold(_)
@@ -569,10 +599,7 @@ impl fmt::Display for ScanError {
                 f,
                 "cumulative --proof-pack input exceeds {MAX_PACK_TOTAL_INPUT_BYTES} bytes"
             ),
-            Self::TooManyProofPackHeaders => write!(
-                f,
-                "supplied --proof-pack headers exceed MAX_CACHED_HEADERS ({MAX_CACHED_HEADERS}); pass packs covering at most {MAX_CACHED_HEADERS} blocks so no verified header is evicted"
-            ),
+            Self::Checkpoint(err) => write!(f, "{err}"),
             Self::Driver(err) => write!(f, "{err}"),
             Self::MirrorHttp(err) => write!(f, "{err}"),
             Self::MirrorMold(err) => write!(f, "{err}"),
@@ -639,7 +666,11 @@ impl fmt::Display for ScanError {
 
 impl std::error::Error for ScanError {}
 
-fn load_proof_packs(driver: &VaneDriver, paths: &[PathBuf]) -> Result<(), ScanError> {
+fn load_proof_packs(
+    driver: &VaneDriver,
+    paths: &[PathBuf],
+    checkpoint: Option<&Checkpoint>,
+) -> Result<Option<CheckpointBinding>, ScanError> {
     let raw_packs = read_bounded_input_files(
         paths,
         true,
@@ -654,27 +685,42 @@ fn load_proof_packs(driver: &VaneDriver, paths: &[PathBuf]) -> Result<(), ScanEr
         MultiFileReadError::CumulativeTooLarge { .. } => ScanError::ProofPackCumulativeTooLarge,
     })?;
 
-    let mut span_min: Option<u64> = None;
-    let mut span_max: Option<u64> = None;
-
-    for bytes in raw_packs {
-        // Pre-validate pack bounds with 0 STARK verifications so overflowing spans fail BEFORE
-        // burning STARK CPU work or evicting cached headers.
-        let (first_h, last_h) = driver.plan_pack_bounds(&bytes).map_err(ScanError::Driver)?;
-        let new_min = span_min.map_or(first_h, |m| m.min(first_h));
-        let new_max = span_max.map_or(last_h, |m| m.max(last_h));
-        let span_len = new_max
-            .checked_sub(new_min)
-            .and_then(|d| d.checked_add(1))
-            .ok_or(ScanError::TooManyProofPackHeaders)?;
-        if span_len > MAX_CACHED_HEADERS as u64 {
-            return Err(ScanError::TooManyProofPackHeaders);
-        }
-        driver.verify_pack(bytes).map_err(ScanError::Driver)?;
-        span_min = Some(new_min);
-        span_max = Some(new_max);
+    if raw_packs.is_empty() {
+        return Ok(None);
     }
-    Ok(())
+
+    // Pass 1 (0 STARKs): validate pack framing, overlap conflicts, contiguity, header cap,
+    // and optional checkpoint anchor match, returning packs sorted ascending by `first_height`.
+    let prechecked =
+        precheck_and_order_packs(raw_packs, checkpoint, driver.verified_header_count())
+            .map_err(ScanError::Checkpoint)?;
+
+    // Pass 2: verify each pack once in ascending order (with exact cross-pack work pre-check).
+    for bytes in prechecked.ordered_bytes {
+        let _ = driver.plan_pack_bounds(&bytes).map_err(ScanError::Driver)?;
+        driver.verify_pack(bytes).map_err(ScanError::Driver)?;
+    }
+
+    // Pass 3: bind the full verified header span against the optional checkpoint via `nocket-core`.
+    let Some(ckpt) = checkpoint else {
+        return Ok(None);
+    };
+    let span_count = prechecked
+        .span_max
+        .checked_sub(prechecked.span_min)
+        .and_then(|d| d.checked_add(1))
+        .and_then(|n| usize::try_from(n).ok())
+        .ok_or(ScanError::InternalLedgerInvariant)?;
+    let mut verified_headers: Vec<Header> = Vec::with_capacity(span_count);
+    for h in prechecked.span_min..=prechecked.span_max {
+        let Some(hdr) = driver.verified_header(h) else {
+            return Err(ScanError::InternalLedgerInvariant);
+        };
+        verified_headers.push(hdr);
+    }
+    let binding = bind_scan_headers_against_checkpoint(&verified_headers, ckpt)
+        .map_err(ScanError::Checkpoint)?;
+    Ok(Some(binding))
 }
 
 fn tx_touches_identity(tx: &TxDetails, target: Digest) -> bool {
@@ -733,8 +779,26 @@ pub async fn run_private_scan<F: MirrorFetcher>(
     fetcher: &F,
     driver: &VaneDriver,
 ) -> Result<ScanReport, ScanError> {
-    // 1. Optional PoW proof-pack verification.
-    load_proof_packs(driver, plan.proof_packs())?;
+    // 0. Optional checkpoint load & verification (0 STARKs, 0 network).
+    let loaded_checkpoint = match plan.checkpoint() {
+        Some(pin) => {
+            let loaded = load_verified_checkpoint_file(pin).map_err(ScanError::Checkpoint)?;
+            validate_scan_first_height_against_checkpoint(
+                &loaded.checkpoint,
+                plan.expected_first_height(),
+            )
+            .map_err(ScanError::Checkpoint)?;
+            Some(loaded)
+        }
+        None => None,
+    };
+
+    // 1. Optional PoW proof-pack verification (with pre-STARK continuity & checkpoint binding).
+    let pack_binding = load_proof_packs(
+        driver,
+        plan.proof_packs(),
+        loaded_checkpoint.as_ref().map(|c| &c.checkpoint),
+    )?;
 
     // Open disk cache (if enabled) before network work so symlink/dir errors fail early.
     let cache = plan.cache().open_cache().map_err(ScanError::Cache)?;
@@ -747,6 +811,10 @@ pub async fn run_private_scan<F: MirrorFetcher>(
     let head = parse_filter_head_manifest(&head_bytes).map_err(ScanError::MirrorMold)?;
 
     // 3. Pin & anti-freeze checks.
+    if let Some(loaded) = &loaded_checkpoint {
+        verify_scan_head_against_checkpoint(&loaded.checkpoint, &head)
+            .map_err(ScanError::Checkpoint)?;
+    }
     if let Some(expected_first) = plan.expected_first_height() {
         if head.first_height() != expected_first {
             return Err(ScanError::ExpectedFirstHeightMismatch {
@@ -811,6 +879,13 @@ pub async fn run_private_scan<F: MirrorFetcher>(
         } else {
             parse_filter_index_manifest(&idx_bytes, idx_ptr).map_err(ScanError::MirrorMold)?
         };
+        if let Some(loaded) = &loaded_checkpoint {
+            verify_scan_batch_descriptors_against_checkpoint(
+                &loaded.checkpoint,
+                index_manifest.epochs(),
+            )
+            .map_err(ScanError::Checkpoint)?;
+        }
         if !from_cache {
             if let Some(c) = &cache {
                 c.write_verified(idx_ptr.path(), idx_ptr.sha256(), &idx_bytes)
@@ -823,6 +898,10 @@ pub async fn run_private_scan<F: MirrorFetcher>(
 
     let tail_fetched = head.tail().is_some();
     if let Some(tail) = head.tail() {
+        if let Some(loaded) = &loaded_checkpoint {
+            verify_scan_batch_descriptors_against_checkpoint(&loaded.checkpoint, &[*tail])
+                .map_err(ScanError::Checkpoint)?;
+        }
         batches.push(*tail);
     }
 
@@ -838,6 +917,7 @@ pub async fn run_private_scan<F: MirrorFetcher>(
     let mut filters_scanned = 0u64;
     let mut hits: Vec<(u64, Digest)> = Vec::new();
     let last_batch_idx = batches.len().saturating_sub(1);
+    let mut checkpoint_filter_checked = false;
 
     for (batch_idx, desc) in batches.iter().enumerate() {
         let is_epoch = desc.is_epoch();
@@ -926,6 +1006,13 @@ pub async fn run_private_scan<F: MirrorFetcher>(
         if batch_idx == last_batch_idx && last_f.block_id() != head.tip_block_id() {
             return Err(ScanError::TipBlockIdMismatch);
         }
+        if let Some(loaded) = &loaded_checkpoint {
+            if verify_scan_batch_against_checkpoint(&loaded.checkpoint, desc, &filters)
+                .map_err(ScanError::Checkpoint)?
+            {
+                checkpoint_filter_checked = true;
+            }
+        }
 
         for f in &filters {
             if let Some(hdr) = driver.verified_header(f.height()) {
@@ -952,6 +1039,10 @@ pub async fn run_private_scan<F: MirrorFetcher>(
         }
     }
 
+    if loaded_checkpoint.is_some() && !checkpoint_filter_checked {
+        return Err(ScanError::InternalLedgerInvariant);
+    }
+
     // 6. Resolve hits via `VaneDriver` (`k-of-n` quorum, zero watched identities on wire).
     let mut ledger = WatchLedger::new(&watchlist_identities).map_err(ScanError::Ledger)?;
     let mut match_logs: BTreeMap<Digest, (BoundedMatchLog<u64>, BoundedMatchLog<Digest>)> = plan
@@ -973,6 +1064,10 @@ pub async fn run_private_scan<F: MirrorFetcher>(
         let details = block_qv.value;
         if details.height != hit_height || details.block_id != hit_block_id {
             return Err(ScanError::HitBlockMismatch { height: hit_height });
+        }
+        if let Some(loaded) = &loaded_checkpoint {
+            verify_hit_block_against_checkpoint(&loaded.checkpoint, &details)
+                .map_err(ScanError::Checkpoint)?;
         }
         if let Some((prev_h, prev_id)) = last_applied {
             if prev_h.checked_add(1) == Some(hit_height) && details.parent != prev_id {
@@ -1035,10 +1130,21 @@ pub async fn run_private_scan<F: MirrorFetcher>(
         });
     }
 
+    let checkpoint_summary = loaded_checkpoint.map(|loaded| ScanCheckpointSummary {
+        checkpoint_id: loaded.checkpoint.checkpoint_id(),
+        height: loaded.checkpoint.anchor().height(),
+        filter_anchored: loaded.checkpoint.anchor().filter_anchor().is_some(),
+        pack_binding,
+    });
+    let first_height_pinned = plan.expected_first_height().is_some()
+        || checkpoint_summary
+            .as_ref()
+            .is_some_and(|cp| cp.filter_anchored);
+
     Ok(ScanReport {
         filter_mirror: plan.mirror().canonical_uri(),
         first_height: head.first_height(),
-        first_height_pinned: plan.expected_first_height().is_some(),
+        first_height_pinned,
         tip_height: head.tip_height(),
         tip_block_id: head.tip_block_id(),
         tip_filter_header: head.tip_filter_header(),
@@ -1053,6 +1159,7 @@ pub async fn run_private_scan<F: MirrorFetcher>(
         header_bound_hits,
         rpc_quorum_k: driver.required_quorum(),
         rpc_upstreams: driver.upstream_count(),
+        checkpoint: checkpoint_summary,
         balances,
     })
 }
@@ -1091,6 +1198,8 @@ mod tests {
             Some(&FilterHeader([0xab; 32]).to_hex()),
             CachePlan::Disabled,
             Vec::new(),
+            None,
+            None,
         ) {
             Ok(p) => p,
             Err(e) => panic!("valid scan plan: {e}"),
@@ -1105,6 +1214,8 @@ mod tests {
             None,
             CachePlan::Disabled,
             Vec::new(),
+            None,
+            None,
         ) {
             Ok(_) => panic!("empty watchlist must fail"),
             Err(e) => e,
@@ -1120,6 +1231,8 @@ mod tests {
             None,
             CachePlan::Disabled,
             Vec::new(),
+            None,
+            None,
         ) {
             Ok(_) => panic!("legacy v0 pubkey must fail"),
             Err(e) => e,
@@ -1135,6 +1248,8 @@ mod tests {
             None,
             CachePlan::Disabled,
             Vec::new(),
+            None,
+            None,
         ) {
             Ok(_) => panic!("invalid first_name must fail"),
             Err(e) => e,
@@ -1151,6 +1266,8 @@ mod tests {
             None,
             CachePlan::Disabled,
             Vec::new(),
+            None,
+            None,
         ) {
             Ok(_) => panic!("unaligned height must fail"),
             Err(e) => e,
@@ -1163,18 +1280,40 @@ mod tests {
 
         // Bad hex tip filter header -> exit 2
         let err_hex = match ScanPlan::new(
-            &[fn1],
+            std::slice::from_ref(&fn1),
             DEFAULT_FILTER_MIRROR,
             None,
             Some("not-hex"),
             CachePlan::Disabled,
             Vec::new(),
+            None,
+            None,
         ) {
             Ok(_) => panic!("bad hex must fail"),
             Err(e) => e,
         };
         assert_eq!(err_hex, ScanError::InvalidExpectedTipHeaderHex);
         assert_eq!(err_hex.exit_code(), ExitCode::from(2));
+
+        // --expected-checkpoint-id without --checkpoint delegates to CheckpointCliError -> exit 2
+        let err_pin_req = match ScanPlan::new(
+            &[fn1],
+            DEFAULT_FILTER_MIRROR,
+            None,
+            None,
+            CachePlan::Disabled,
+            Vec::new(),
+            None,
+            Some(&"aa".repeat(32)),
+        ) {
+            Ok(_) => panic!("expected-checkpoint-id without checkpoint must fail"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            err_pin_req,
+            ScanError::Checkpoint(CheckpointCliError::ExpectedCheckpointIdRequiresCheckpoint)
+        );
+        assert_eq!(err_pin_req.exit_code(), ExitCode::from(2));
 
         // CachePlan validation: empty / `..` / unset env vars all fail closed with exit 2
         let err_dotdot =
@@ -1219,6 +1358,8 @@ mod tests {
             None,
             CachePlan::Disabled,
             Vec::new(),
+            None,
+            None,
         ) {
             Ok(_) => panic!("watchlist > MAX_WATCHLIST_LEN must fail"),
             Err(e) => e,
@@ -1460,6 +1601,7 @@ mod tests {
             header_bound_hits: 0,
             rpc_quorum_k: 2,
             rpc_upstreams: 2,
+            checkpoint: None,
             balances: vec![IdentityScanEntry {
                 balance: bal.clone(),
                 matched_height_count: hlog.total_count,
@@ -1474,6 +1616,7 @@ mod tests {
             Err(e) => panic!("ScanReport::to_json must be valid JSON: {e}"),
         };
         assert_eq!(parsed["first_height_pinned"], serde_json::json!(true));
+        assert_eq!(parsed["checkpoint"], serde_json::Value::Null);
         assert_eq!(
             parsed["filter_mirror"],
             serde_json::json!("https://snapshots.nockanalytics.com:443/\"quoted\"")

@@ -12,7 +12,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use clap::{Parser, Subcommand};
+use clap::{ArgGroup, Parser, Subcommand};
+use nocket_core::checkpoint::{format_bignum_be_hex, Checkpoint};
 use nocket_core::filter::MAX_FILTER_BATCH_BYTES;
 use nocket_core::ledger::BalanceStatus;
 use nocket_core::quorum::DEFAULT_MAX_HEIGHT_SKEW;
@@ -24,6 +25,10 @@ use nocket_core::rpc::{
     BlockSelector, Identity, SchnorrPubkey, TxDetailsPayload, TxLookup, NICKS_PER_NOCK,
 };
 use nocket_core::Digest;
+use nocket_proxy::checkpoints::{
+    binding_kind_str, build_checkpoint_from_plan, verify_checkpoint_from_plan,
+    verify_pack_from_plan, BuildCheckpointPlan, VerifyCheckpointPlan, VerifyPackPlan,
+};
 use nocket_proxy::config::{
     ListenAddr, VaneConfig, DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_ENDPOINTS, DEFAULT_LISTEN_ADDR,
     DEFAULT_MAX_SKEW_RETRIES, DEFAULT_RPC_TIMEOUT_SECS,
@@ -92,10 +97,70 @@ enum Command {
         /// Base58 Tip5 first-name digest or base58 Cheetah Schnorr pubkey.
         identity: String,
     },
-    /// Verify a local `NPK1` proof-pack file on native CPU through `nocket-core`.
+    /// Offline-verify a local `NPK1` proof-pack file on native CPU through `nocket-core`,
+    /// optionally binding it to a pinned `NKC1` checkpoint.
     VerifyPack {
         /// Path to a local `NPK1` proof-pack file (capped at `MAX_PROOF_PACK_BYTES`).
         path: PathBuf,
+        /// Optional `NKC1` checkpoint file to bind the pack against (`Included` or `Extended`).
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+        /// Optional expected 64-lowercase-hex `checkpoint_id` pin (requires `--checkpoint`).
+        #[arg(long = "expected-checkpoint-id")]
+        expected_checkpoint_id: Option<String>,
+        /// Emit canonical single-line JSON metadata to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Offline-build a canonical `NKC1` (`Pinned`) checkpoint from a PoW-verified `NPK1` proof
+    /// pack or raw jammed v1 page file.
+    #[command(group(
+        ArgGroup::new("checkpoint_source")
+            .required(true)
+            .args(["pack", "page"])
+    ))]
+    BuildCheckpoint {
+        /// Local `NPK1` proof-pack file (PoW-verified offline before anchoring).
+        #[arg(long)]
+        pack: Option<PathBuf>,
+        /// Local raw jammed v1 page file (PoW-verified offline before anchoring).
+        #[arg(long)]
+        page: Option<PathBuf>,
+        /// Optional block height inside the input to anchor (defaults to pack tip / page height).
+        #[arg(long)]
+        height: Option<u64>,
+        /// Optional epoch-aligned first height of an `NGF1` filter stream (paired with `--filter-header`; caller-asserted, not computed by `build-checkpoint`).
+        #[arg(long = "filter-first-height")]
+        filter_first_height: Option<u64>,
+        /// Optional 64-lowercase-hex `FilterHeader` at the checkpoint height (paired with `--filter-first-height`; caller-asserted, verify via `verify-checkpoint --filters`).
+        #[arg(long = "filter-header")]
+        filter_header: Option<String>,
+        /// Destination path for the canonical `NKC1` checkpoint file.
+        #[arg(long)]
+        out: PathBuf,
+        /// Emit canonical single-line JSON metadata to stdout.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Offline-verify a local `NKC1` checkpoint file and optional `NPK1` pack / `NGF1` filter batch bindings.
+    VerifyCheckpoint {
+        /// Path to a local `NKC1` checkpoint file (capped at `MAX_CHECKPOINT_BYTES`).
+        path: PathBuf,
+        /// Optional expected 64-lowercase-hex `checkpoint_id` pin.
+        #[arg(long = "expected-checkpoint-id")]
+        expected_checkpoint_id: Option<String>,
+        /// Optional local `NPK1` proof-pack file to verify and bind against the checkpoint.
+        #[arg(long)]
+        pack: Option<PathBuf>,
+        /// Optional local `NGF1` filter batch file to verify against the checkpoint's `filter_anchor`.
+        #[arg(long)]
+        filters: Option<PathBuf>,
+        /// Previous 64-lowercase-hex `FilterHeader` when `--filters` starts above `filter_anchor.first_height`.
+        #[arg(long = "prev-filter-header")]
+        prev_filter_header: Option<String>,
+        /// Emit canonical single-line JSON metadata to stdout.
+        #[arg(long)]
+        json: bool,
     },
     /// Verify consecutive raw jammed v1 page files and write a canonical `NPK1` proof pack.
     Pack {
@@ -180,6 +245,12 @@ enum Command {
         /// Optional local `NPK1` proof-pack file(s) for cryptographic PoW header & `tx_ids_root` binding.
         #[arg(long = "proof-pack")]
         proof_packs: Vec<PathBuf>,
+        /// Optional local `NKC1` checkpoint file pinning chain state (and optional `FILT-02` filter anchor).
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+        /// Optional expected 64-lowercase-hex `checkpoint_id` pin (requires `--checkpoint`).
+        #[arg(long = "expected-checkpoint-id")]
+        expected_checkpoint_id: Option<String>,
         /// Local disk cache directory for verified immutable epochs/index (default: XDG/HOME cache).
         #[arg(long = "cache-dir", conflicts_with = "no_cache")]
         cache_dir: Option<PathBuf>,
@@ -207,8 +278,184 @@ enum Command {
     },
 }
 
-fn read_bounded_pack_file(path: &Path) -> Result<Vec<u8>, FileReadError> {
-    read_bounded_regular_file(path, MAX_PROOF_PACK_BYTES)
+fn print_checkpoint_anchor_summary(ckpt: &Checkpoint) {
+    let a = ckpt.anchor();
+    println!("Checkpoint ID: {}", ckpt.checkpoint_id().to_hex());
+    println!("Network: {}", a.network().as_str());
+    println!("Height: #{}", a.height());
+    println!("Block ID: {}", a.block_id().to_base58());
+    println!("Parent: {}", a.parent().to_base58());
+    println!(
+        "Accumulated work: {}",
+        format_bignum_be_hex(a.accumulated_work().as_bignum())
+    );
+    match a.filter_anchor() {
+        Some(fa) => println!(
+            "Filter anchor: first_height=#{} filter_header={}",
+            fa.first_height(),
+            fa.filter_header().to_hex()
+        ),
+        None => println!("Filter anchor: none (header-only)"),
+    }
+}
+
+struct BuildCheckpointArgs<'a> {
+    pack: Option<PathBuf>,
+    page: Option<PathBuf>,
+    height: Option<u64>,
+    filter_first_height: Option<u64>,
+    filter_header: Option<&'a str>,
+    out: PathBuf,
+    json: bool,
+}
+
+fn run_build_checkpoint_command(args: BuildCheckpointArgs<'_>) -> ExitCode {
+    let plan = match BuildCheckpointPlan::new(
+        args.pack,
+        args.page,
+        args.height,
+        args.filter_first_height,
+        args.filter_header,
+        args.out,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return err.exit_code();
+        }
+    };
+    let built = match build_checkpoint_from_plan(&plan) {
+        Ok(b) => b,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return err.exit_code();
+        }
+    };
+    if args.json {
+        println!("{}", built.to_json());
+    } else {
+        let a = built.checkpoint.anchor();
+        println!("Checkpoint: Built & written (canonical NKC1, Pinned)");
+        print_checkpoint_anchor_summary(&built.checkpoint);
+        println!("Bytes: {}", built.byte_len);
+        println!("SHA-256: {}", built.sha256.to_hex());
+        println!(
+            "Note: Pinned checkpoints anchor trust at #{}; verify or share Checkpoint ID out-of-band.",
+            a.height()
+        );
+        if a.filter_anchor().is_some() {
+            println!(
+                "Warning: --filter-header is caller-asserted and was not verified against filter batches by build-checkpoint; verify via 'nocket verify-checkpoint --filters'."
+            );
+        }
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_verify_checkpoint_command(
+    path: PathBuf,
+    expected_checkpoint_id: Option<&str>,
+    pack: Option<PathBuf>,
+    filters: Option<PathBuf>,
+    prev_filter_header: Option<&str>,
+    json: bool,
+) -> ExitCode {
+    let plan = match VerifyCheckpointPlan::new(
+        path,
+        expected_checkpoint_id,
+        pack,
+        filters,
+        prev_filter_header,
+    ) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return err.exit_code();
+        }
+    };
+    let report = match verify_checkpoint_from_plan(&plan) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return err.exit_code();
+        }
+    };
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        let ckpt = &report.loaded.checkpoint;
+        let a = ckpt.anchor();
+        println!("Checkpoint: Verified (canonical NKC1, Pinned)");
+        print_checkpoint_anchor_summary(ckpt);
+        if let Some(binding) = &report.pack_binding {
+            println!(
+                "Pack binding: {} (#{}..=#{}, tip={})",
+                binding_kind_str(binding.kind()),
+                binding.first_height(),
+                binding.last_height(),
+                binding.tip_block_id().to_base58()
+            );
+        }
+        if let Some(fb) = report.filter_binding {
+            println!(
+                "Filter binding: #{}..=#{} (end_filter_header={})",
+                fb.first_height,
+                fb.last_height,
+                fb.end_filter_header.to_hex()
+            );
+            if fb.last_height > a.height() && report.pack_binding.is_none() {
+                println!(
+                    "Notice: filters above #{} extend past the checkpoint anchor; pass --pack covering post-checkpoint heights to bind their block_ids to PoW headers.",
+                    a.height()
+                );
+            }
+        }
+        println!("Bytes: {}", report.loaded.byte_len);
+        println!("SHA-256: {}", report.loaded.sha256.to_hex());
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_verify_pack_command(
+    path: PathBuf,
+    checkpoint: Option<PathBuf>,
+    expected_checkpoint_id: Option<&str>,
+    json: bool,
+) -> ExitCode {
+    let plan = match VerifyPackPlan::new(path, checkpoint, expected_checkpoint_id) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return err.exit_code();
+        }
+    };
+    let report = match verify_pack_from_plan(&plan) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return err.exit_code();
+        }
+    };
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        println!("Proof pack: Verified (native CPU)");
+        println!("Range: #{}..=#{}", report.first_height, report.last_height);
+        println!("Tip height: {}", report.tip.height());
+        println!("Tip block ID: {}", report.tip.block_id().to_base58());
+        if let (Some(id), Some(height), Some(binding)) = (
+            report.checkpoint_id,
+            report.checkpoint_height,
+            &report.pack_binding,
+        ) {
+            println!(
+                "Checkpoint: {} (#{height}, id={})",
+                binding_kind_str(binding.kind()),
+                id.to_hex()
+            );
+        }
+    }
+    ExitCode::SUCCESS
 }
 
 fn fmt_pack_input_error(err: MultiFileReadError) -> String {
@@ -488,6 +735,8 @@ struct ScanArgs<'a> {
     expected_first_height: Option<u64>,
     expected_tip_filter_header: Option<&'a str>,
     proof_packs: Vec<PathBuf>,
+    checkpoint: Option<PathBuf>,
+    expected_checkpoint_id: Option<&'a str>,
     cache_dir: Option<&'a Path>,
     no_cache: bool,
     json: bool,
@@ -496,6 +745,31 @@ struct ScanArgs<'a> {
 fn print_scan_report(report: &ScanReport) {
     println!("Privacy: Local NGF1 scan (zero watched identities sent on wire)");
     println!("Filter mirror: {}", report.filter_mirror);
+    if let Some(cp) = &report.checkpoint {
+        let id_hex = cp.checkpoint_id.to_hex();
+        let pack_label = match &cp.pack_binding {
+            Some(b) => binding_kind_str(b.kind()),
+            None => "none",
+        };
+        println!(
+            "Checkpoint: #{} (id={}..., filter_anchor={}, pack_binding={pack_label})",
+            cp.height,
+            &id_hex[..16],
+            if cp.filter_anchored { "yes" } else { "no" },
+        );
+        if !cp.filter_anchored {
+            println!(
+                "Notice: header-only checkpoint pins block_id at #{} but does not authenticate GCS filter contents.",
+                cp.height,
+            );
+        }
+        if report.tip_height > cp.height {
+            println!(
+                "Notice: filters above #{} chain forward from the checkpoint but require PoW --proof-pack headers or independent mirrors for full inclusion proof.",
+                cp.height,
+            );
+        }
+    }
     println!(
         "Scanned: #{}..=#{} ({} filters; epochs={} cached, {} fetched; tail={})",
         report.first_height,
@@ -649,6 +923,8 @@ async fn run_scan_command(rpc: &RpcFlags<'_>, args: ScanArgs<'_>) -> ExitCode {
         args.expected_tip_filter_header,
         cache_plan,
         args.proof_packs,
+        args.checkpoint,
+        args.expected_checkpoint_id,
     ) {
         Ok(p) => p,
         Err(err) => {
@@ -807,6 +1083,55 @@ async fn run(cli: Cli) -> ExitCode {
     } = cli;
 
     let (driver, canonical_upstreams) = match command {
+        Command::VerifyPack {
+            path,
+            checkpoint,
+            expected_checkpoint_id,
+            json,
+        } => {
+            return run_verify_pack_command(
+                path,
+                checkpoint,
+                expected_checkpoint_id.as_deref(),
+                json,
+            );
+        }
+        Command::BuildCheckpoint {
+            pack,
+            page,
+            height,
+            filter_first_height,
+            filter_header,
+            out,
+            json,
+        } => {
+            return run_build_checkpoint_command(BuildCheckpointArgs {
+                pack,
+                page,
+                height,
+                filter_first_height,
+                filter_header: filter_header.as_deref(),
+                out,
+                json,
+            });
+        }
+        Command::VerifyCheckpoint {
+            path,
+            expected_checkpoint_id,
+            pack,
+            filters,
+            prev_filter_header,
+            json,
+        } => {
+            return run_verify_checkpoint_command(
+                path,
+                expected_checkpoint_id.as_deref(),
+                pack,
+                filters,
+                prev_filter_header.as_deref(),
+                json,
+            );
+        }
         Command::Pack { out, json, pages } => return run_pack_command(&out, json, &pages),
         Command::ConcatPacks { out, json, packs } => {
             return run_concat_packs_command(&out, json, &packs);
@@ -850,6 +1175,8 @@ async fn run(cli: Cli) -> ExitCode {
             expected_first_height,
             expected_tip_filter_header,
             proof_packs,
+            checkpoint,
+            expected_checkpoint_id,
             cache_dir,
             no_cache,
             json,
@@ -866,6 +1193,8 @@ async fn run(cli: Cli) -> ExitCode {
                 expected_first_height,
                 expected_tip_filter_header: expected_tip_filter_header.as_deref(),
                 proof_packs,
+                checkpoint,
+                expected_checkpoint_id: expected_checkpoint_id.as_deref(),
                 cache_dir: cache_dir.as_deref(),
                 no_cache,
                 json,
@@ -1007,32 +1336,10 @@ async fn run(cli: Cli) -> ExitCode {
                 }
             }
         }
-        Command::VerifyPack { path } => {
-            let bytes = match read_bounded_pack_file(&path) {
-                Ok(b) => b,
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    return ExitCode::from(2);
-                }
-            };
-            match driver.verify_pack(bytes) {
-                Ok(summary) => {
-                    println!("Proof pack: Verified (native CPU)");
-                    println!(
-                        "Range: #{}..=#{}",
-                        summary.first_height, summary.last_height
-                    );
-                    println!("Tip height: {}", summary.tip.height());
-                    println!("Tip block ID: {}", summary.tip.block_id().to_base58());
-                    ExitCode::SUCCESS
-                }
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    err.exit_code()
-                }
-            }
-        }
-        Command::Pack { .. }
+        Command::VerifyPack { .. }
+        | Command::BuildCheckpoint { .. }
+        | Command::VerifyCheckpoint { .. }
+        | Command::Pack { .. }
         | Command::ConcatPacks { .. }
         | Command::BuildFilters { .. }
         | Command::VerifyFilters { .. }
@@ -1125,6 +1432,10 @@ mod tests {
     use nocket_proxy::fs_io::AtomicWriteError;
 
     use super::*;
+
+    fn read_bounded_pack_file(path: &Path) -> Result<Vec<u8>, FileReadError> {
+        read_bounded_regular_file(path, MAX_PROOF_PACK_BYTES)
+    }
 
     #[test]
     fn format_nock_is_exact_without_floats() {

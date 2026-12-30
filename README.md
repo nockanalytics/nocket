@@ -28,9 +28,52 @@ nocket balance <BASE58_FIRST_NAME_OR_PUBKEY>
 # (watched addresses never leave the device)
 nocket scan --first-name <BASE58_FIRST_NAME>
 
-# Verify the proof-of-work in a local NPK1 header pack
+# Verify the proof-of-work in a local NPK1 header pack (offline)
 nocket verify-pack ./headers.npk1
+
+# Build and verify a canonical NKC1 checkpoint offline
+nocket build-checkpoint --pack ./headers.npk1 --out ./checkpoint.nkc1
+nocket verify-checkpoint ./checkpoint.nkc1 --pack ./headers.npk1
+
+# Pin a private scan to an NKC1 checkpoint (and optional checkpoint ID)
+nocket scan --first-name <BASE58_FIRST_NAME> \
+  --checkpoint ./checkpoint.nkc1 \
+  --expected-checkpoint-id <64_LOWER_HEX_CHECKPOINT_ID>
 ```
+
+## Checkpoints (`NKC1`)
+
+`nocket` supports deterministic, offline-verifiable `NKC1` checkpoints (`docs/checkpoints-v1.md`) to pin chain history and optional `FILT-02` filter-stream commitments across CLI commands:
+
+```bash
+# Mint a Pinned NKC1 checkpoint from a PoW-verified NPK1 pack (or --page <RAW_JAM>)
+# with an optional caller-asserted FILT-02 filter anchor:
+nocket build-checkpoint --pack ./headers.npk1 \
+  --filter-first-height 40960 \
+  --filter-header <64_LOWER_HEX_FILTER_HEADER> \
+  --out ./checkpoint.nkc1
+
+# Verify an NKC1 checkpoint offline against an expected checkpoint_id, NPK1 pack, and NGF1 filter batch:
+nocket verify-checkpoint ./checkpoint.nkc1 \
+  --expected-checkpoint-id <64_LOWER_HEX_CHECKPOINT_ID> \
+  --pack ./headers.npk1 \
+  --filters ./filters.ngf1 \
+  --prev-filter-header <64_LOWER_HEX_PREV_FILTER_HEADER>
+
+# Verify an NPK1 proof pack offline and bind it against a checkpoint:
+nocket verify-pack ./headers.npk1 --checkpoint ./checkpoint.nkc1
+
+# Pin a private scan to a checkpoint:
+nocket scan --first-name <BASE58_FIRST_NAME> \
+  --checkpoint ./checkpoint.nkc1 \
+  --expected-checkpoint-id <64_LOWER_HEX_CHECKPOINT_ID>
+```
+
+### Checkpoint Trust Boundaries
+
+- **`Pinned` vs. `StarkV1`:** v1 builds and verifies `Pinned` checkpoints whose `checkpoint_id` (BLAKE3 over the canonical anchor payload) is compared out-of-band (or via `--expected-checkpoint-id`). The reserved `StarkV1` proof kind fails closed (`exit 4`) until a verified recursive proof format is standardized.
+- **Caller-asserted `--filter-header`:** `nocket build-checkpoint` PoW-verifies the block header from `--pack` or `--page` locally, but does **not** compute or verify `--filter-header` against `NGF1` batches. Always authenticate filter anchors via `nocket verify-checkpoint --filters` (and `--pack` to cross-check post-checkpoint `block_id`s).
+- **Header-only checkpoints & post-checkpoint filters:** A header-only checkpoint (omitting `--filter-first-height` / `--filter-header`) pins `block_id` and consensus header fields at the checkpoint height but does not authenticate GCS filter contents. Filters above the checkpoint height chain forward from the anchor and require PoW `--proof-pack` headers or independent mirrors for full inclusion proof.
 
 ## Local gRPC Proxy
 
