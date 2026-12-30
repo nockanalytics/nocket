@@ -11,6 +11,7 @@
 
 extern crate alloc;
 
+pub mod checkpoint;
 pub mod filter;
 pub mod ledger;
 pub mod quorum;
