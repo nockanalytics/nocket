@@ -39,6 +39,7 @@ use nocket_proxy::fs_io::{
     FileReadError, MultiFileReadError, WriteMode, MAX_PACK_TOTAL_INPUT_BYTES,
 };
 use nocket_proxy::mirror_http::HyperMirrorClient;
+use nocket_proxy::privacy::{load_static_decoy_pool, PrivacyConfig, DEFAULT_PRIVACY_DECOYS};
 use nocket_proxy::scan::{
     run_private_scan, CachePlan, ScanPlan, ScanReport, MAX_REPORTED_MATCHED_ITEMS,
 };
@@ -194,6 +195,15 @@ enum Command {
         /// Loopback listen address (`127.0.0.1:<port>` or `[::1]:<port>`).
         #[arg(long, default_value = DEFAULT_LISTEN_ADDR)]
         listen: String,
+        /// Number of sticky real-UTXO decoy queries per `WalletGetBalance` page-1 call (`0..=15`; `0` disables privacy cover).
+        #[arg(long = "privacy-decoys", default_value_t = DEFAULT_PRIVACY_DECOYS)]
+        privacy_decoys: usize,
+        /// Maximum CSPRNG-uniform per-slot jitter delay in milliseconds (`0..=2000`; defaults to `150` when `--privacy-decoys > 0`).
+        #[arg(long = "privacy-jitter-ms")]
+        privacy_jitter_ms: Option<u64>,
+        /// Optional static file of newline-separated Base58 v1 `first_name` decoy digests.
+        #[arg(long = "decoy-pool")]
+        decoy_pool: Option<PathBuf>,
     },
 }
 
@@ -1027,9 +1037,45 @@ async fn run(cli: Cli) -> ExitCode {
         | Command::BuildFilters { .. }
         | Command::VerifyFilters { .. }
         | Command::Scan { .. } => ExitCode::from(2),
-        Command::Serve { listen } => {
+        Command::Serve {
+            listen,
+            privacy_decoys,
+            privacy_jitter_ms,
+            decoy_pool,
+        } => {
             let listen_addr = match ListenAddr::parse(&listen) {
                 Ok(addr) => addr,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let static_pool = match decoy_pool {
+                None => None,
+                Some(path) => match load_static_decoy_pool(&path) {
+                    Ok(pool) => Some(pool),
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::from(2);
+                    }
+                },
+            };
+            let privacy_cfg = match PrivacyConfig::new(
+                privacy_decoys,
+                privacy_jitter_ms,
+                static_pool,
+                total_upstreams,
+            ) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    return ExitCode::from(2);
+                }
+            };
+            let privacy_summary = privacy_cfg.summary();
+            let required_k = driver.required_quorum();
+            let server = match VerifyingProxyServer::with_privacy(Arc::new(driver), privacy_cfg) {
+                Ok(srv) => srv,
                 Err(err) => {
                     eprintln!("error: {err}");
                     return ExitCode::from(2);
@@ -1045,13 +1091,13 @@ async fn run(cli: Cli) -> ExitCode {
                     return ExitCode::from(2);
                 }
             };
-            let required_k = driver.required_quorum();
-            let server = VerifyingProxyServer::new(Arc::new(driver));
+            server.warm_privacy_pools();
             println!(
-                "Listening on http://{} (quorum {}/{}; upstreams: {})",
+                "Listening on http://{} (quorum {}/{}; privacy: {}; upstreams: {})",
                 listen_addr.socket_addr(),
                 required_k,
                 total_upstreams,
+                privacy_summary,
                 canonical_upstreams.join(", ")
             );
             let shutdown = async {

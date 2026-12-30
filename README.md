@@ -24,6 +24,10 @@ nocket tx <BASE58_TX_ID>
 # Check a balance by v1 first-name digest or legacy v0 public key
 nocket balance <BASE58_FIRST_NAME_OR_PUBKEY>
 
+# Privately scan a v1 first-name balance locally using NGF1 compact block filters
+# (watched addresses never leave the device)
+nocket scan --first-name <BASE58_FIRST_NAME>
+
 # Verify the proof-of-work in a local NPK1 header pack
 nocket verify-pack ./headers.npk1
 ```
@@ -49,6 +53,19 @@ nockchain-wallet --client public \
 The proxy checks responses against independent upstream nodes before returning them to the wallet. If the nodes disagree on consensus state, it returns a gRPC `DATA_LOSS` error instead of forwarding the response.
 
 The proxy only listens on loopback addresses (`127.0.0.1` or `[::1]`).
+
+### Privacy Modes & Honest Guarantees
+
+| Command | Use Case | Privacy Model | Key Limits |
+|---|---|---|---|
+| `nocket scan` | Watch-only balance verification | **Zero watched addresses on wire (`PRIV-01`):** scans `NGF1` compact block filters locally and fetches only matched block heights and transaction IDs across multi-RPC quorum. | Watch-only (`GetTransactionDetails` omits `name.last` and jammed `note_data` needed to sign spends). |
+| `nocket serve` | Spendable local wallet proxy (`nockchain-wallet`, Iris) | **Sticky-cohort *k*-anonymity** (*k* = `decoys + 1`, default `--privacy-decoys 3`, `--privacy-jitter-ms 150`) over liveness-probed active v1 `first_name` UTXOs (preferring single-page non-whale addresses) harvested asymmetrically across independent upstreams (`h % N == j`, with self-harvest subtraction). Reshuffled per query with mandatory slot-0 + inter-slot CSPRNG jitter and full-cohort completion. | Passive (honest-but-curious) non-colluding upstream model only. Does **not** defeat active fault-injecting Byzantine upstreams or all-upstream collusion. Asymmetric background warmup takes ~20–40s on default mainnet endpoints (failing closed with `Unavailable` until ready; use `--decoy-pool` for instant readiness). Stickiness holds within one `nocket serve` process lifetime (restarting from the same IP rotates cohorts). Continuation pages (`page_token != ""`), network IP metadata (route via Tor/VPN), and `WalletSendTransaction` broadcasts remain visible. Legacy v0 pubkeys require `--privacy-decoys 0`. |
+
+Proxy privacy options on `nocket serve`:
+
+- `--privacy-decoys <N>` (`0..=15`, default `3`; pass `0` to disable decoy cover or query legacy v0 pubkeys).
+- `--privacy-jitter-ms <MS>` (`0..=2000`, default `150` when `--privacy-decoys > 0`). Expected per-page latency is roughly `(decoys + 1) * (rpc_rtt + jitter / 2)`.
+- `--decoy-pool <PATH>`: optional static newline-separated Base58 v1 `first_name` file (required if running `--privacy-decoys > 0` with a single upstream, and recommended in 2-of-2 setups if you do not trust upstreams against decoy poisoning).
 
 ## Workspace
 
