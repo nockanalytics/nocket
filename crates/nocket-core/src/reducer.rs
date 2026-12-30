@@ -23,6 +23,12 @@ use nocket_pow::{
     VerifyError, Work,
 };
 
+use crate::checkpoint::{
+    check_npk1_envelope, check_split_pack_against_checkpoint, classify_binding_range,
+    verify_filter_batch_for_checkpoint, verify_headers_against_checkpoint,
+    verify_pack_against_checkpoint, Checkpoint, CheckpointError, CheckpointId, PackEnvelopeError,
+    MAX_CHECKPOINT_BYTES,
+};
 use crate::filter::{
     decode_filter_batch, BlockFilter, FilterError, MAX_FILTERS_PER_BATCH, MAX_WATCHLIST_LEN,
 };
@@ -61,10 +67,10 @@ pub const MAX_SAVE_BYTES: usize = 5 * 1024 * 1024;
 /// Canonical magic header for `NKS1` kernel save blobs.
 pub const NKS1_MAGIC: &[u8; 4] = b"NKS1";
 
-const NPK1_MAGIC: &[u8; 4] = b"NPK1";
 const ANCHOR_TAG_NONE: u8 = 0x00;
 const ANCHOR_TAG_PAGE: u8 = 0x01;
 const ANCHOR_TAG_PACK: u8 = 0x02;
+const ANCHOR_TAG_CHECKPOINT: u8 = 0x03;
 
 /// Canonical `NPK1` proof-pack descriptor returned by [`pack_verified_pages`] and
 /// [`concat_header_packs`].
@@ -259,20 +265,32 @@ impl PackVerifyPlan {
         };
         frame_single_entry_pack(&self.bytes, byte_start, byte_end)
     }
+
+    /// Frame the unverified suffix `entries[verify_from_index..]` into one canonical `NPK1` pack
+    /// owned by `nocket-pow`, skipping already-verified cached headers and pre-checkpoint blocks.
+    pub fn unverified_suffix_pack(&self) -> Result<Vec<u8>, VerifyError> {
+        if self.verify_from_index == 0 {
+            return Ok(self.bytes.clone());
+        }
+        if self.verify_from_index + 1 == self.entries.len() {
+            return self.entry_pack(self.verify_from_index);
+        }
+        let mut single_packs = Vec::with_capacity(self.entries.len() - self.verify_from_index);
+        for idx in self.verify_from_index..self.entries.len() {
+            single_packs.push(self.entry_pack(idx)?);
+        }
+        let slices: Vec<&[u8]> = single_packs.iter().map(Vec::as_slice).collect();
+        let spliced = pow_concat_header_packs(&slices, MAX_PROOF_PACK_BYTES, MAX_HEADERS_PER_PACK)?;
+        Ok(spliced.bytes)
+    }
 }
 
 fn validate_pack_envelope(bytes: &[u8]) -> Result<(), ReducerError> {
-    if bytes.len() > MAX_PROOF_PACK_BYTES {
-        return Err(ReducerError::PayloadTooLarge);
+    match check_npk1_envelope(bytes) {
+        Ok(()) | Err(PackEnvelopeError::EmptyPack) => Ok(()),
+        Err(PackEnvelopeError::PackTooLarge) => Err(ReducerError::PayloadTooLarge),
+        Err(PackEnvelopeError::TooManyHeaders) => Err(ReducerError::TooManyPackHeaders),
     }
-    if bytes.len() >= 8 && &bytes[0..4] == NPK1_MAGIC {
-        let count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        let count_usize = usize::try_from(count).map_err(|_| ReducerError::TooManyPackHeaders)?;
-        if count_usize > MAX_HEADERS_PER_PACK {
-            return Err(ReducerError::TooManyPackHeaders);
-        }
-    }
-    Ok(())
 }
 
 /// Caller-assigned unique identifier for an in-flight kernel request.
@@ -302,8 +320,16 @@ impl From<TransportFailure> for UpstreamFailure {
 /// Raw untrusted proof bytes retained strictly for `on_save` -> `on_load` re-verification.
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum TipProofBytes {
-    Page(Vec<u8>),
-    Pack(Vec<u8>),
+    Page { tip_height: u64, bytes: Vec<u8> },
+    Pack { tip_height: u64, bytes: Vec<u8> },
+}
+
+impl TipProofBytes {
+    const fn tip_height(&self) -> u64 {
+        match self {
+            Self::Page { tip_height, .. } | Self::Pack { tip_height, .. } => *tip_height,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -454,6 +480,7 @@ pub struct KernelState {
     k_of_n: KofN,
     skew_policy: SkewPolicy,
     watchlist: Vec<Identity>,
+    checkpoint: Option<Checkpoint>,
     verified_headers: BTreeMap<u64, Header>,
     anchor_proof: Option<TipProofBytes>,
     // Ephemeral (not persisted in NKS1):
@@ -469,12 +496,25 @@ impl KernelState {
             k_of_n,
             skew_policy,
             watchlist: Vec::new(),
+            checkpoint: None,
             verified_headers: BTreeMap::new(),
             anchor_proof: None,
             active_requests: BTreeMap::new(),
             cursors: BTreeMap::new(),
             next_cursor_id: 1,
         }
+    }
+
+    /// Initialize a clean kernel state pinned to a validated `checkpoint`.
+    pub fn init_with_checkpoint(
+        k_of_n: KofN,
+        skew_policy: SkewPolicy,
+        checkpoint: Checkpoint,
+    ) -> Result<Self, CheckpointError> {
+        checkpoint.verify_proof()?;
+        let mut state = Self::init(k_of_n, skew_policy);
+        state.checkpoint = Some(checkpoint);
+        Ok(state)
     }
 
     pub const fn k_of_n(&self) -> &KofN {
@@ -487,6 +527,10 @@ impl KernelState {
 
     pub fn watchlist(&self) -> &[Identity] {
         &self.watchlist
+    }
+
+    pub const fn checkpoint(&self) -> Option<&Checkpoint> {
+        self.checkpoint.as_ref()
     }
 
     /// Peek the verified tip maximizing `(accumulated_work, height)` across `verified_headers`.
@@ -525,16 +569,43 @@ impl KernelState {
 
         let split = pow_split_header_pack(&bytes, MAX_PROOF_PACK_BYTES, MAX_HEADERS_PER_PACK)
             .map_err(PackPlanError::Verify)?;
+        if let Some(cp) = &self.checkpoint {
+            if self.verified_headers.is_empty()
+                || classify_binding_range(
+                    cp.anchor().height(),
+                    split.first_height,
+                    split.last_height,
+                )
+                .is_some()
+            {
+                check_split_pack_against_checkpoint(&split, cp)
+                    .map_err(|err| PackPlanError::Reducer(ReducerError::CheckpointConflict(err)))?;
+            }
+        }
         check_headers_against_cache(&self.verified_headers, &split.entries, true)
             .map_err(PackPlanError::Reducer)?;
 
-        let verify_from_index = match self.verified_tip() {
+        let floor_index = match &self.checkpoint {
+            Some(cp) => split
+                .entries
+                .iter()
+                .position(|entry| entry.height >= cp.anchor().height())
+                .ok_or(PackPlanError::Reducer(ReducerError::CheckpointConflict(
+                    CheckpointError::DiscontinuousRange {
+                        checkpoint_height: cp.anchor().height(),
+                        first_height: split.first_height,
+                        last_height: split.last_height,
+                    },
+                )))?,
             None => 0,
+        };
+        let verify_from_index = match self.verified_tip() {
+            None => floor_index,
             Some(tip) => split
                 .entries
                 .iter()
                 .position(|entry| entry.height > tip.height())
-                .unwrap_or(0),
+                .map_or(floor_index, |idx| idx.max(floor_index)),
         };
 
         let mut entries = Vec::with_capacity(split.entries.len());
@@ -559,11 +630,21 @@ impl KernelState {
         })
     }
 
-    /// Serialize kernel config, watchlist, and raw untrusted anchor proof bytes into `NKS1`.
+    /// Serialize kernel config, watchlist, optional pinned checkpoint, and raw untrusted anchor
+    /// proof bytes into `NKS1`.
     ///
-    /// Never serializes trusted `Header` structs; [`KernelState::on_load`] re-verifies the
-    /// saved proof bytes through `nocket_pow::verify_*`.
+    /// Never serializes trusted `Header` structs; [`KernelState::on_load`] and
+    /// [`KernelState::on_load_with_checkpoint`] re-verify the saved proof bytes through
+    /// `nocket_pow::verify_*`.
     pub fn on_save(&self) -> Result<Vec<u8>, SaveError> {
+        if self.checkpoint.is_some() {
+            if let Some(tip) = self.verified_tip() {
+                if self.anchor_proof.as_ref().map(TipProofBytes::tip_height) != Some(tip.height()) {
+                    return Err(SaveError::AnchorTooLarge);
+                }
+            }
+        }
+
         let n = u16::try_from(self.k_of_n.n()).map_err(|_| SaveError::PayloadTooLarge)?;
         let k = u16::try_from(self.k_of_n.k()).map_err(|_| SaveError::PayloadTooLarge)?;
         let watchlist_len =
@@ -585,32 +666,22 @@ impl KernelState {
                 Identity::LegacyPubkey(pk) => out.extend_from_slice(&pk.to_le_bytes()),
             }
         }
-        match &self.anchor_proof {
-            None => out.push(ANCHOR_TAG_NONE),
-            Some(TipProofBytes::Page(bytes)) => {
-                if bytes.is_empty() {
-                    return Err(SaveError::EmptyAnchorPayload);
-                }
-                if bytes.len() > MAX_VERIFY_PAGE_BYTES {
-                    return Err(SaveError::AnchorTooLarge);
-                }
-                let len = u32::try_from(bytes.len()).map_err(|_| SaveError::AnchorTooLarge)?;
-                out.push(ANCHOR_TAG_PAGE);
-                out.extend_from_slice(&len.to_le_bytes());
-                out.extend_from_slice(bytes);
+        if let Some(cp) = &self.checkpoint {
+            let nkc1_bytes = cp.encode_nkc1();
+            if nkc1_bytes.is_empty() {
+                return Err(SaveError::EmptyAnchorPayload);
             }
-            Some(TipProofBytes::Pack(bytes)) => {
-                if bytes.is_empty() {
-                    return Err(SaveError::EmptyAnchorPayload);
-                }
-                if bytes.len() > MAX_PROOF_PACK_BYTES {
-                    return Err(SaveError::AnchorTooLarge);
-                }
-                let len = u32::try_from(bytes.len()).map_err(|_| SaveError::AnchorTooLarge)?;
-                out.push(ANCHOR_TAG_PACK);
-                out.extend_from_slice(&len.to_le_bytes());
-                out.extend_from_slice(bytes);
+            if nkc1_bytes.len() > MAX_CHECKPOINT_BYTES {
+                return Err(SaveError::Checkpoint(CheckpointError::PayloadTooLarge));
             }
+            let nkc1_len = u32::try_from(nkc1_bytes.len())
+                .map_err(|_| SaveError::Checkpoint(CheckpointError::PayloadTooLarge))?;
+            out.push(ANCHOR_TAG_CHECKPOINT);
+            out.extend_from_slice(&nkc1_len.to_le_bytes());
+            out.extend_from_slice(&nkc1_bytes);
+            write_anchor_proof(&mut out, self.anchor_proof.as_ref())?;
+        } else {
+            write_anchor_proof(&mut out, self.anchor_proof.as_ref())?;
         }
         if out.len() > MAX_SAVE_BYTES {
             return Err(SaveError::PayloadTooLarge);
@@ -620,6 +691,26 @@ impl KernelState {
 
     /// Decode an untrusted `NKS1` save blob and re-verify any saved proof anchor via `nocket_pow`.
     pub fn on_load(bytes: &[u8]) -> Result<Self, SaveError> {
+        Self::on_load_inner(bytes, None)
+    }
+
+    /// Decode an untrusted `NKS1` save blob while enforcing that it is pinned to
+    /// `expected_checkpoint`, rejecting unpinned blobs (`CheckpointDowngrade`) and mismatched
+    /// checkpoints (`CheckpointMismatch`) before executing STARK verification.
+    pub fn on_load_with_checkpoint(
+        bytes: &[u8],
+        expected_checkpoint: &Checkpoint,
+    ) -> Result<Self, SaveError> {
+        Self::on_load_inner(bytes, Some(expected_checkpoint))
+    }
+
+    fn on_load_inner(
+        bytes: &[u8],
+        expected_checkpoint: Option<&Checkpoint>,
+    ) -> Result<Self, SaveError> {
+        if let Some(exp) = expected_checkpoint {
+            exp.verify_proof().map_err(SaveError::Checkpoint)?;
+        }
         if bytes.len() > MAX_SAVE_BYTES {
             return Err(SaveError::PayloadTooLarge);
         }
@@ -697,53 +788,53 @@ impl KernelState {
 
         let anchor_tag = take_u8(bytes, &mut off)?;
         let mut verified_headers = BTreeMap::new();
-        let anchor_proof = match anchor_tag {
-            ANCHOR_TAG_NONE => None,
-            ANCHOR_TAG_PAGE => {
-                let len_u32 = take_u32(bytes, &mut off)?;
-                let len = usize::try_from(len_u32).map_err(|_| SaveError::AnchorTooLarge)?;
-                if len == 0 {
-                    return Err(SaveError::EmptyAnchorPayload);
-                }
-                if len > MAX_VERIFY_PAGE_BYTES {
-                    return Err(SaveError::AnchorTooLarge);
-                }
-                let page_bytes = take_slice(bytes, &mut off, len)?.to_vec();
-                let header = verify_page(&page_bytes).map_err(SaveError::Verify)?;
-                verified_headers.insert(header.height(), header);
-                Some(TipProofBytes::Page(page_bytes))
+        let (checkpoint, anchor_proof) = match anchor_tag {
+            ANCHOR_TAG_NONE | ANCHOR_TAG_PAGE | ANCHOR_TAG_PACK
+                if expected_checkpoint.is_some() =>
+            {
+                return Err(SaveError::CheckpointDowngrade);
             }
-            ANCHOR_TAG_PACK => {
-                let len_u32 = take_u32(bytes, &mut off)?;
-                let len = usize::try_from(len_u32).map_err(|_| SaveError::AnchorTooLarge)?;
-                if len == 0 {
+            ANCHOR_TAG_NONE | ANCHOR_TAG_PAGE | ANCHOR_TAG_PACK => {
+                let proof =
+                    decode_anchor_proof(bytes, &mut off, anchor_tag, None, &mut verified_headers)?;
+                (None, proof)
+            }
+            ANCHOR_TAG_CHECKPOINT => {
+                let nkc1_len_u32 = take_u32(bytes, &mut off)?;
+                let nkc1_len = usize::try_from(nkc1_len_u32)
+                    .map_err(|_| SaveError::Checkpoint(CheckpointError::PayloadTooLarge))?;
+                if nkc1_len == 0 {
                     return Err(SaveError::EmptyAnchorPayload);
                 }
-                if len > MAX_PROOF_PACK_BYTES {
-                    return Err(SaveError::AnchorTooLarge);
+                if nkc1_len > MAX_CHECKPOINT_BYTES {
+                    return Err(SaveError::Checkpoint(CheckpointError::PayloadTooLarge));
                 }
-                let pack_bytes = take_slice(bytes, &mut off, len)?.to_vec();
-                if pack_bytes.len() >= 8 && &pack_bytes[0..4] == NPK1_MAGIC {
-                    let count = u32::from_le_bytes([
-                        pack_bytes[4],
-                        pack_bytes[5],
-                        pack_bytes[6],
-                        pack_bytes[7],
-                    ]);
-                    let count_usize =
-                        usize::try_from(count).map_err(|_| SaveError::TooManyPackHeaders)?;
-                    if count_usize > MAX_HEADERS_PER_PACK {
-                        return Err(SaveError::TooManyPackHeaders);
+                let nkc1_slice = take_slice(bytes, &mut off, nkc1_len)?;
+                let cp = Checkpoint::decode_nkc1(nkc1_slice).map_err(SaveError::Checkpoint)?;
+                cp.verify_proof().map_err(SaveError::Checkpoint)?;
+                if let Some(exp) = expected_checkpoint {
+                    if &cp != exp {
+                        return Err(SaveError::CheckpointMismatch {
+                            expected: exp.checkpoint_id(),
+                            observed: cp.checkpoint_id(),
+                        });
                     }
                 }
-                let headers = verify_header_pack(&pack_bytes, None).map_err(SaveError::Verify)?;
-                if headers.len() > MAX_HEADERS_PER_PACK {
-                    return Err(SaveError::TooManyPackHeaders);
+                let inner_tag = take_u8(bytes, &mut off)?;
+                if !matches!(
+                    inner_tag,
+                    ANCHOR_TAG_NONE | ANCHOR_TAG_PAGE | ANCHOR_TAG_PACK
+                ) {
+                    return Err(SaveError::UnknownAnchorTag(inner_tag));
                 }
-                for h in headers {
-                    verified_headers.insert(h.height(), h);
-                }
-                Some(TipProofBytes::Pack(pack_bytes))
+                let proof = decode_anchor_proof(
+                    bytes,
+                    &mut off,
+                    inner_tag,
+                    Some(&cp),
+                    &mut verified_headers,
+                )?;
+                (Some(cp), proof)
             }
             other => return Err(SaveError::UnknownAnchorTag(other)),
         };
@@ -756,6 +847,7 @@ impl KernelState {
             k_of_n,
             skew_policy,
             watchlist,
+            checkpoint,
             verified_headers,
             anchor_proof,
             active_requests: BTreeMap::new(),
@@ -816,6 +908,9 @@ impl KernelState {
 pub enum Event {
     SetWatchlist {
         entries: Vec<Identity>,
+    },
+    PinCheckpoint {
+        bytes: Vec<u8>,
     },
     ProofPack {
         request_id: RequestId,
@@ -930,6 +1025,12 @@ pub enum ReducerError {
         cached: Digest,
         incoming: Digest,
     },
+    InvalidCheckpoint(CheckpointError),
+    CheckpointAlreadyPinned {
+        existing: CheckpointId,
+        incoming: CheckpointId,
+    },
+    CheckpointConflict(CheckpointError),
 }
 
 /// Closed tagged union of pure effect/result cards emitted by [`reduce`].
@@ -1015,6 +1116,12 @@ pub enum SaveError {
     AnchorTooLarge,
     TooManyPackHeaders,
     Verify(VerifyError),
+    Checkpoint(CheckpointError),
+    CheckpointDowngrade,
+    CheckpointMismatch {
+        expected: CheckpointId,
+        observed: CheckpointId,
+    },
 }
 
 impl fmt::Display for SaveError {
@@ -1044,6 +1151,21 @@ impl fmt::Display for SaveError {
             Self::AnchorTooLarge => write!(f, "NKS1 anchor payload exceeds ceiling"),
             Self::TooManyPackHeaders => write!(f, "NKS1 anchor pack exceeds MAX_HEADERS_PER_PACK"),
             Self::Verify(e) => write!(f, "NKS1 anchor PoW re-verification failed: {e}"),
+            Self::Checkpoint(e) => write!(f, "NKS1 checkpoint verification failed: {e}"),
+            Self::CheckpointDowngrade => {
+                write!(
+                    f,
+                    "unpinned NKS1 state refused because a checkpoint is required"
+                )
+            }
+            Self::CheckpointMismatch { expected, observed } => {
+                write!(
+                    f,
+                    "NKS1 checkpoint mismatch: expected {}, observed {}",
+                    expected.to_hex(),
+                    observed.to_hex()
+                )
+            }
         }
     }
 }
@@ -1114,7 +1236,7 @@ fn verify_exact_link<P: CacheHeaderView, Q: CacheHeaderView>(prev: &P, cur: &Q) 
 
 /// Exact production cache-consistency validator called by `Event::ProofPack`
 /// (`require_connected = true`), `KernelState::plan_pack_verification` (`require_connected = true`),
-/// and `HeaderTip` commit (`require_connected = false`).
+/// and `HeaderTip` commit (`require_connected = checkpoint.is_some()`).
 fn check_headers_against_cache<C: CacheHeaderView, I: CacheHeaderView>(
     cache: &BTreeMap<u64, C>,
     incoming: &[I],
@@ -1204,12 +1326,15 @@ fn resolve_header_tip_round<H: CacheHeaderView + Clone + Eq>(
     replies: &[UpstreamReply<H>],
     k_of_n: &KofN,
     skew: SkewPolicy,
+    require_connected: bool,
 ) -> HeaderTipResolution<H> {
     match evaluate_header_quorum(replies, k_of_n, skew) {
         HeaderQuorumInner::Quorum(qv) => {
-            if let Err(err) =
-                check_headers_against_cache(cache, core::slice::from_ref(&qv.value), false)
-            {
+            if let Err(err) = check_headers_against_cache(
+                cache,
+                core::slice::from_ref(&qv.value),
+                require_connected,
+            ) {
                 return HeaderTipResolution::CacheRejected(err);
             }
             HeaderTipResolution::Commit(qv)
@@ -1289,6 +1414,72 @@ pub fn reduce(mut state: KernelState, event: Event) -> (KernelState, Vec<Card>) 
             (state, Vec::new())
         }
 
+        Event::PinCheckpoint { bytes } => {
+            let cp = match Checkpoint::decode_nkc1(&bytes) {
+                Ok(cp) => cp,
+                Err(err) => {
+                    return (
+                        state,
+                        vec![Card::EventRejected {
+                            request_id: None,
+                            reason: ReducerError::InvalidCheckpoint(err),
+                        }],
+                    );
+                }
+            };
+            if let Err(err) = cp.verify_proof() {
+                return (
+                    state,
+                    vec![Card::EventRejected {
+                        request_id: None,
+                        reason: ReducerError::InvalidCheckpoint(err),
+                    }],
+                );
+            }
+            if let Some(existing) = &state.checkpoint {
+                if existing == &cp {
+                    return (state, Vec::new());
+                }
+                let existing_id = existing.checkpoint_id();
+                let incoming_id = cp.checkpoint_id();
+                return (
+                    state,
+                    vec![Card::EventRejected {
+                        request_id: None,
+                        reason: ReducerError::CheckpointAlreadyPinned {
+                            existing: existing_id,
+                            incoming: incoming_id,
+                        },
+                    }],
+                );
+            }
+            if !state.verified_headers.is_empty() {
+                let cached: Vec<Header> = state.verified_headers.values().cloned().collect();
+                if let Err(err) = verify_headers_against_checkpoint(&cached, &cp) {
+                    return (
+                        state,
+                        vec![Card::EventRejected {
+                            request_id: None,
+                            reason: ReducerError::CheckpointConflict(err),
+                        }],
+                    );
+                }
+                if let Err(err) =
+                    anchor_proof_binds_to_checkpoint(state.anchor_proof.as_ref(), &cached, &cp)
+                {
+                    return (
+                        state,
+                        vec![Card::EventRejected {
+                            request_id: None,
+                            reason: ReducerError::CheckpointConflict(err),
+                        }],
+                    );
+                }
+            }
+            state.checkpoint = Some(cp);
+            (state, Vec::new())
+        }
+
         Event::ProofPack { request_id, bytes } => {
             if state.active_requests.contains_key(&request_id) {
                 return (
@@ -1309,32 +1500,127 @@ pub fn reduce(mut state: KernelState, event: Event) -> (KernelState, Vec<Card>) 
                 );
             }
 
-            let headers = match verify_header_pack(&bytes, None) {
-                Ok(h) => h,
-                Err(error) => {
-                    return (state, vec![Card::ProofPackRejected { request_id, error }]);
-                }
-            };
-            if headers.len() > MAX_HEADERS_PER_PACK {
-                return (
-                    state,
-                    vec![Card::EventRejected {
-                        request_id: Some(request_id),
-                        reason: ReducerError::TooManyPackHeaders,
-                    }],
-                );
-            }
-            if let Err(reason) =
-                check_headers_against_cache(&state.verified_headers, &headers, true)
+            let headers = if let (Some(cp), true) =
+                (&state.checkpoint, state.verified_headers.is_empty())
             {
-                return (
-                    state,
-                    vec![Card::EventRejected {
-                        request_id: Some(request_id),
-                        reason,
-                    }],
-                );
-            }
+                match verify_pack_against_checkpoint(&bytes, cp) {
+                    Ok((h, _)) => h,
+                    Err(CheckpointError::Verify(error)) => {
+                        return (state, vec![Card::ProofPackRejected { request_id, error }]);
+                    }
+                    Err(CheckpointError::PackTooLarge) => {
+                        return (
+                            state,
+                            vec![Card::EventRejected {
+                                request_id: Some(request_id),
+                                reason: ReducerError::PayloadTooLarge,
+                            }],
+                        );
+                    }
+                    Err(CheckpointError::TooManyHeaders) => {
+                        return (
+                            state,
+                            vec![Card::EventRejected {
+                                request_id: Some(request_id),
+                                reason: ReducerError::TooManyPackHeaders,
+                            }],
+                        );
+                    }
+                    Err(err) => {
+                        return (
+                            state,
+                            vec![Card::EventRejected {
+                                request_id: Some(request_id),
+                                reason: ReducerError::CheckpointConflict(err),
+                            }],
+                        );
+                    }
+                }
+            } else {
+                let binds_cp = if let Some(cp) = &state.checkpoint {
+                    let split = match pow_split_header_pack(
+                        &bytes,
+                        MAX_PROOF_PACK_BYTES,
+                        MAX_HEADERS_PER_PACK,
+                    ) {
+                        Ok(s) => s,
+                        Err(error) => {
+                            return (state, vec![Card::ProofPackRejected { request_id, error }]);
+                        }
+                    };
+                    let overlaps_cp = classify_binding_range(
+                        cp.anchor().height(),
+                        split.first_height,
+                        split.last_height,
+                    )
+                    .is_some();
+                    if overlaps_cp {
+                        if let Err(err) = check_split_pack_against_checkpoint(&split, cp) {
+                            return (
+                                state,
+                                vec![Card::EventRejected {
+                                    request_id: Some(request_id),
+                                    reason: ReducerError::CheckpointConflict(err),
+                                }],
+                            );
+                        }
+                    }
+                    if let Err(reason) =
+                        check_headers_against_cache(&state.verified_headers, &split.entries, true)
+                    {
+                        return (
+                            state,
+                            vec![Card::EventRejected {
+                                request_id: Some(request_id),
+                                reason,
+                            }],
+                        );
+                    }
+                    overlaps_cp
+                } else {
+                    false
+                };
+
+                let h = match verify_header_pack(&bytes, None) {
+                    Ok(h) => h,
+                    Err(error) => {
+                        return (state, vec![Card::ProofPackRejected { request_id, error }]);
+                    }
+                };
+                if h.len() > MAX_HEADERS_PER_PACK {
+                    return (
+                        state,
+                        vec![Card::EventRejected {
+                            request_id: Some(request_id),
+                            reason: ReducerError::TooManyPackHeaders,
+                        }],
+                    );
+                }
+                if binds_cp {
+                    if let Some(cp) = &state.checkpoint {
+                        if let Err(err) = verify_headers_against_checkpoint(&h, cp) {
+                            return (
+                                state,
+                                vec![Card::EventRejected {
+                                    request_id: Some(request_id),
+                                    reason: ReducerError::CheckpointConflict(err),
+                                }],
+                            );
+                        }
+                    }
+                }
+                if let Err(reason) = check_headers_against_cache(&state.verified_headers, &h, true)
+                {
+                    return (
+                        state,
+                        vec![Card::EventRejected {
+                            request_id: Some(request_id),
+                            reason,
+                        }],
+                    );
+                }
+                h
+            };
 
             let first_height = headers[0].height();
             let last_header = headers[headers.len() - 1].clone();
@@ -1348,7 +1634,21 @@ pub fn reduce(mut state: KernelState, event: Event) -> (KernelState, Vec<Card>) 
             };
             state.insert_verified_headers(headers);
             if should_update_anchor {
-                state.anchor_proof = Some(TipProofBytes::Pack(bytes));
+                if let Some(cp) = state.checkpoint.clone() {
+                    update_checkpoint_anchor_proof_pack(
+                        &mut state.anchor_proof,
+                        &cp,
+                        first_height,
+                        last_height,
+                        bytes,
+                        MAX_PROOF_PACK_BYTES,
+                    );
+                } else {
+                    state.anchor_proof = Some(TipProofBytes::Pack {
+                        tip_height: last_height,
+                        bytes,
+                    });
+                }
             }
             (
                 state,
@@ -2074,6 +2374,7 @@ pub fn reduce(mut state: KernelState, event: Event) -> (KernelState, Vec<Card>) 
 
             let validated = validate_filter_batch_for_range(
                 &state.verified_headers,
+                state.checkpoint.as_ref(),
                 from_height,
                 to_height,
                 &bytes,
@@ -2167,9 +2468,32 @@ fn finish_header_tip(mut state: KernelState, request_id: RequestId) -> (KernelSt
         &replies,
         &state.k_of_n,
         state.skew_policy,
+        state.checkpoint.is_some(),
     ) {
         HeaderTipResolution::Commit(qv) => {
             let header = qv.value.clone();
+            if let Some(cp) = &state.checkpoint {
+                if state.verified_headers.is_empty()
+                    || classify_binding_range(
+                        cp.anchor().height(),
+                        header.height(),
+                        header.height(),
+                    )
+                    .is_some()
+                {
+                    if let Err(err) =
+                        verify_headers_against_checkpoint(core::slice::from_ref(&header), cp)
+                    {
+                        return (
+                            state,
+                            vec![Card::EventRejected {
+                                request_id: Some(request_id),
+                                reason: ReducerError::CheckpointConflict(err),
+                            }],
+                        );
+                    }
+                }
+            }
             let should_update_anchor = match state.verified_tip() {
                 None => true,
                 Some(prev) => {
@@ -2180,7 +2504,22 @@ fn finish_header_tip(mut state: KernelState, request_id: RequestId) -> (KernelSt
             state.insert_verified_headers(vec![header.clone()]);
             if should_update_anchor {
                 if let Some(page_bytes) = raw_pages.remove(&header.block_id()) {
-                    state.anchor_proof = Some(TipProofBytes::Page(page_bytes));
+                    if let Some(cp) = state.checkpoint.clone() {
+                        update_checkpoint_anchor_proof_page(
+                            &mut state.anchor_proof,
+                            &cp,
+                            header.height(),
+                            page_bytes,
+                            MAX_PROOF_PACK_BYTES,
+                        );
+                    } else {
+                        state.anchor_proof = Some(TipProofBytes::Page {
+                            tip_height: header.height(),
+                            bytes: page_bytes,
+                        });
+                    }
+                } else if state.checkpoint.is_some() {
+                    state.anchor_proof = None;
                 }
             }
             (
@@ -2490,8 +2829,9 @@ fn finish_broadcast(mut state: KernelState, request_id: RequestId) -> (KernelSta
     )
 }
 
-fn validate_filter_batch_for_range(
-    verified_headers: &BTreeMap<u64, Header>,
+fn validate_filter_batch_for_range<H: VerifiedHeaderView>(
+    verified_headers: &BTreeMap<u64, H>,
+    checkpoint: Option<&Checkpoint>,
     from_height: u64,
     to_height: u64,
     bytes: &[u8],
@@ -2518,6 +2858,49 @@ fn validate_filter_batch_for_range(
                 observed: f.block_id(),
             });
         }
+    }
+    if let Some(cp) = checkpoint {
+        verify_filter_batch_for_checkpoint(cp, None, &filters).map_err(|err| match err {
+            CheckpointError::FilterHeaderMismatch { expected, observed } => {
+                FilterError::FilterHeaderMismatch { expected, observed }
+            }
+            CheckpointError::FilterBlockIdMismatch { height } => {
+                if let Some(observed) = filters
+                    .iter()
+                    .find(|f| f.height() == height)
+                    .map(BlockFilter::block_id)
+                {
+                    FilterError::BlockIdMismatch {
+                        height,
+                        expected: cp.anchor().block_id(),
+                        observed,
+                    }
+                } else {
+                    FilterError::RangeMismatch {
+                        expected_from: from_height,
+                        expected_to: to_height,
+                        observed_from,
+                        observed_to,
+                    }
+                }
+            }
+            CheckpointError::Filter(e) => e,
+            CheckpointError::FilterAnchorFirstHeightMismatch {
+                anchor_first_height,
+                batch_first_height,
+            } => FilterError::RangeMismatch {
+                expected_from: anchor_first_height,
+                expected_to: to_height,
+                observed_from: batch_first_height,
+                observed_to,
+            },
+            _ => FilterError::RangeMismatch {
+                expected_from: from_height,
+                expected_to: to_height,
+                observed_from,
+                observed_to,
+            },
+        })?;
     }
     Ok(filters)
 }
@@ -2587,6 +2970,293 @@ fn finish_filter_sync(mut state: KernelState, request_id: RequestId) -> (KernelS
             outcome,
         }],
     )
+}
+
+fn write_anchor_proof(
+    out: &mut Vec<u8>,
+    anchor_proof: Option<&TipProofBytes>,
+) -> Result<(), SaveError> {
+    match anchor_proof {
+        None => {
+            out.push(ANCHOR_TAG_NONE);
+            Ok(())
+        }
+        Some(TipProofBytes::Page { bytes, .. }) => {
+            if bytes.is_empty() {
+                return Err(SaveError::EmptyAnchorPayload);
+            }
+            if bytes.len() > MAX_VERIFY_PAGE_BYTES {
+                return Err(SaveError::AnchorTooLarge);
+            }
+            let len = u32::try_from(bytes.len()).map_err(|_| SaveError::AnchorTooLarge)?;
+            out.push(ANCHOR_TAG_PAGE);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(bytes);
+            Ok(())
+        }
+        Some(TipProofBytes::Pack { bytes, .. }) => {
+            if bytes.is_empty() {
+                return Err(SaveError::EmptyAnchorPayload);
+            }
+            if bytes.len() > MAX_PROOF_PACK_BYTES {
+                return Err(SaveError::AnchorTooLarge);
+            }
+            let len = u32::try_from(bytes.len()).map_err(|_| SaveError::AnchorTooLarge)?;
+            out.push(ANCHOR_TAG_PACK);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(bytes);
+            Ok(())
+        }
+    }
+}
+
+fn decode_anchor_proof(
+    bytes: &[u8],
+    off: &mut usize,
+    anchor_tag: u8,
+    checkpoint: Option<&Checkpoint>,
+    verified_headers: &mut BTreeMap<u64, Header>,
+) -> Result<Option<TipProofBytes>, SaveError> {
+    match anchor_tag {
+        ANCHOR_TAG_NONE => Ok(None),
+        ANCHOR_TAG_PAGE => {
+            let len_u32 = take_u32(bytes, off)?;
+            let len = usize::try_from(len_u32).map_err(|_| SaveError::AnchorTooLarge)?;
+            if len == 0 {
+                return Err(SaveError::EmptyAnchorPayload);
+            }
+            if len > MAX_VERIFY_PAGE_BYTES {
+                return Err(SaveError::AnchorTooLarge);
+            }
+            let page_slice = take_slice(bytes, off, len)?;
+            let header = verify_page(page_slice).map_err(SaveError::Verify)?;
+            if let Some(cp) = checkpoint {
+                verify_headers_against_checkpoint(core::slice::from_ref(&header), cp)
+                    .map_err(SaveError::Checkpoint)?;
+            }
+            let tip_height = header.height();
+            verified_headers.insert(tip_height, header);
+            Ok(Some(TipProofBytes::Page {
+                tip_height,
+                bytes: page_slice.to_vec(),
+            }))
+        }
+        ANCHOR_TAG_PACK => {
+            let len_u32 = take_u32(bytes, off)?;
+            let len = usize::try_from(len_u32).map_err(|_| SaveError::AnchorTooLarge)?;
+            if len == 0 {
+                return Err(SaveError::EmptyAnchorPayload);
+            }
+            if len > MAX_PROOF_PACK_BYTES {
+                return Err(SaveError::AnchorTooLarge);
+            }
+            let pack_slice = take_slice(bytes, off, len)?;
+            match check_npk1_envelope(pack_slice) {
+                Ok(()) | Err(PackEnvelopeError::EmptyPack) => {}
+                Err(PackEnvelopeError::PackTooLarge) => return Err(SaveError::AnchorTooLarge),
+                Err(PackEnvelopeError::TooManyHeaders) => {
+                    return Err(SaveError::TooManyPackHeaders);
+                }
+            }
+            if let Some(cp) = checkpoint {
+                let (headers, binding) =
+                    verify_pack_against_checkpoint(pack_slice, cp).map_err(|err| match err {
+                        CheckpointError::Verify(e) => SaveError::Verify(e),
+                        CheckpointError::PackTooLarge => SaveError::AnchorTooLarge,
+                        CheckpointError::TooManyHeaders => SaveError::TooManyPackHeaders,
+                        other => SaveError::Checkpoint(other),
+                    })?;
+                if headers.len() > MAX_HEADERS_PER_PACK {
+                    return Err(SaveError::TooManyPackHeaders);
+                }
+                for h in headers {
+                    verified_headers.insert(h.height(), h);
+                }
+                Ok(Some(TipProofBytes::Pack {
+                    tip_height: binding.last_height(),
+                    bytes: pack_slice.to_vec(),
+                }))
+            } else {
+                let headers = verify_header_pack(pack_slice, None).map_err(SaveError::Verify)?;
+                if headers.len() > MAX_HEADERS_PER_PACK {
+                    return Err(SaveError::TooManyPackHeaders);
+                }
+                let Some(tip_height) = headers.last().map(Header::height) else {
+                    return Err(SaveError::Verify(VerifyError::EmptyPack));
+                };
+                for h in headers {
+                    verified_headers.insert(h.height(), h);
+                }
+                Ok(Some(TipProofBytes::Pack {
+                    tip_height,
+                    bytes: pack_slice.to_vec(),
+                }))
+            }
+        }
+        other => Err(SaveError::UnknownAnchorTag(other)),
+    }
+}
+
+fn anchor_proof_binds_to_checkpoint(
+    anchor_proof: Option<&TipProofBytes>,
+    cached: &[Header],
+    cp: &Checkpoint,
+) -> Result<(), CheckpointError> {
+    let (Some(first), Some(tip)) = (cached.first(), cached.last()) else {
+        return Err(CheckpointError::EmptyHeaders);
+    };
+    match anchor_proof {
+        None => Err(CheckpointError::DiscontinuousRange {
+            checkpoint_height: cp.anchor().height(),
+            first_height: first.height(),
+            last_height: tip.height(),
+        }),
+        Some(TipProofBytes::Page { bytes, .. }) => {
+            let h = verify_page(bytes).map_err(CheckpointError::Verify)?;
+            verify_headers_against_checkpoint(core::slice::from_ref(&h), cp)?;
+            if h.height() != tip.height() {
+                return Err(CheckpointError::DiscontinuousRange {
+                    checkpoint_height: cp.anchor().height(),
+                    first_height: h.height(),
+                    last_height: tip.height(),
+                });
+            }
+            Ok(())
+        }
+        Some(TipProofBytes::Pack { bytes, .. }) => {
+            let (_, binding) = verify_pack_against_checkpoint(bytes, cp)?;
+            if binding.last_height() != tip.height() {
+                return Err(CheckpointError::DiscontinuousRange {
+                    checkpoint_height: cp.anchor().height(),
+                    first_height: binding.first_height(),
+                    last_height: binding.last_height(),
+                });
+            }
+            Ok(())
+        }
+    }
+}
+
+fn update_checkpoint_anchor_proof_pack(
+    anchor_proof: &mut Option<TipProofBytes>,
+    cp: &Checkpoint,
+    first_height: u64,
+    last_height: u64,
+    bytes: Vec<u8>,
+    max_pack_bytes: usize,
+) {
+    if classify_binding_range(cp.anchor().height(), first_height, last_height).is_some() {
+        if bytes.len() <= max_pack_bytes {
+            *anchor_proof = Some(TipProofBytes::Pack {
+                tip_height: last_height,
+                bytes,
+            });
+        } else {
+            *anchor_proof = None;
+        }
+        return;
+    }
+    *anchor_proof = splice_pack_onto_checkpoint_anchor(
+        anchor_proof.as_ref(),
+        cp,
+        &bytes,
+        last_height,
+        max_pack_bytes,
+    );
+}
+
+fn update_checkpoint_anchor_proof_page(
+    anchor_proof: &mut Option<TipProofBytes>,
+    cp: &Checkpoint,
+    height: u64,
+    page_bytes: Vec<u8>,
+    max_pack_bytes: usize,
+) {
+    if classify_binding_range(cp.anchor().height(), height, height).is_some() {
+        *anchor_proof = Some(TipProofBytes::Page {
+            tip_height: height,
+            bytes: page_bytes,
+        });
+        return;
+    }
+    let single_pack = match pow_pack_verified_pages(&[page_bytes.as_slice()], max_pack_bytes) {
+        Ok((bytes, _)) => bytes,
+        Err(_) => {
+            *anchor_proof = None;
+            return;
+        }
+    };
+    *anchor_proof = splice_pack_onto_checkpoint_anchor(
+        anchor_proof.as_ref(),
+        cp,
+        &single_pack,
+        height,
+        max_pack_bytes,
+    );
+}
+
+fn splice_pack_onto_checkpoint_anchor(
+    existing: Option<&TipProofBytes>,
+    cp: &Checkpoint,
+    incoming_pack: &[u8],
+    incoming_last_height: u64,
+    max_pack_bytes: usize,
+) -> Option<TipProofBytes> {
+    let (base_bytes, base_last_height) = match existing? {
+        TipProofBytes::Page { tip_height, bytes } => {
+            let (packed, _) = pow_pack_verified_pages(&[bytes.as_slice()], max_pack_bytes).ok()?;
+            (packed, *tip_height)
+        }
+        TipProofBytes::Pack { tip_height, bytes } => {
+            if bytes.len() > max_pack_bytes {
+                return None;
+            }
+            (bytes.clone(), *tip_height)
+        }
+    };
+
+    let split =
+        pow_split_header_pack(incoming_pack, MAX_PROOF_PACK_BYTES, MAX_HEADERS_PER_PACK).ok()?;
+
+    let mut owned_tails: Vec<Vec<u8>> = Vec::new();
+    let spliced = if split.first_height > base_last_height {
+        pow_concat_header_packs(
+            &[base_bytes.as_slice(), incoming_pack],
+            max_pack_bytes,
+            MAX_HEADERS_PER_PACK,
+        )
+        .ok()?
+    } else {
+        for entry in &split.entries {
+            if entry.height > base_last_height {
+                let single =
+                    frame_single_entry_pack(incoming_pack, entry.byte_start, entry.byte_end)
+                        .ok()?;
+                owned_tails.push(single);
+            }
+        }
+        if owned_tails.is_empty() {
+            return None;
+        }
+        let mut slices: Vec<&[u8]> = Vec::with_capacity(1 + owned_tails.len());
+        slices.push(base_bytes.as_slice());
+        for tail in &owned_tails {
+            slices.push(tail.as_slice());
+        }
+        pow_concat_header_packs(&slices, max_pack_bytes, MAX_HEADERS_PER_PACK).ok()?
+    };
+
+    if spliced.last_height != incoming_last_height {
+        return None;
+    }
+    let combined_split =
+        pow_split_header_pack(&spliced.bytes, max_pack_bytes, MAX_HEADERS_PER_PACK).ok()?;
+    check_split_pack_against_checkpoint(&combined_split, cp).ok()?;
+
+    Some(TipProofBytes::Pack {
+        tip_height: spliced.last_height,
+        bytes: spliced.bytes,
+    })
 }
 
 fn take_slice<'a>(bytes: &'a [u8], off: &mut usize, len: usize) -> Result<&'a [u8], SaveError> {
@@ -2893,6 +3563,7 @@ mod tests {
             ],
             &policy,
             SkewPolicy::default_policy(),
+            false,
         );
         assert_eq!(
             res,
@@ -2920,6 +3591,7 @@ mod tests {
             ],
             &policy,
             SkewPolicy::default_policy(),
+            false,
         );
         assert_eq!(
             res_cached,
@@ -3115,5 +3787,235 @@ mod tests {
                 }
             ))
         ));
+    }
+
+    #[test]
+    fn checkpoint_splice_overflow_and_short_anchor_pack_fail_closed_on_save() {
+        use super::{
+            pack_verified_pages, reduce, update_checkpoint_anchor_proof_pack, Event, KernelState,
+            RequestId, SaveError, TipProofBytes,
+        };
+        use crate::checkpoint::{Checkpoint, CheckpointAnchor, CheckpointProof, Network};
+        use nocket_pow::verify_page;
+
+        const MAINNET_206291_AIPOW: &[u8] =
+            include_bytes!("../../nocket-pow/tests/fixtures/mainnet_aipow_206291.jam");
+        const MAINNET_206292_ZKPOW: &[u8] =
+            include_bytes!("../../nocket-pow/tests/fixtures/mainnet_zkpow_206292.jam");
+        const MAINNET_206293_AIPOW: &[u8] =
+            include_bytes!("../../nocket-pow/tests/fixtures/mainnet_aipow_206293.jam");
+
+        let h_291 = verify_page(MAINNET_206291_AIPOW)
+            .ok()
+            .unwrap_or_else(|| panic!("verify 206291"));
+        let anchor = CheckpointAnchor::from_header(Network::Mainnet, &h_291, None)
+            .ok()
+            .unwrap_or_else(|| panic!("anchor 206291"));
+        let cp_291 = Checkpoint::new(anchor, CheckpointProof::Pinned);
+
+        let pack_291_292 = pack_verified_pages(&[MAINNET_206291_AIPOW, MAINNET_206292_ZKPOW])
+            .ok()
+            .unwrap_or_else(|| panic!("pack 291..=292"));
+        let pack_293 = pack_verified_pages(&[MAINNET_206293_AIPOW])
+            .ok()
+            .unwrap_or_else(|| panic!("pack 293"));
+
+        let kofn = KofN::new(1, vec![UpstreamId(0)])
+            .ok()
+            .unwrap_or_else(|| panic!("kofn"));
+        let state =
+            KernelState::init_with_checkpoint(kofn, SkewPolicy::default_policy(), cp_291.clone())
+                .ok()
+                .unwrap_or_else(|| panic!("init_with_checkpoint"));
+
+        // Verify [206291, 206292] then [206293] so cache holds all 3 headers and tip is 206293.
+        let (state, _) = reduce(
+            state,
+            Event::ProofPack {
+                request_id: RequestId(1),
+                bytes: pack_291_292.bytes.clone(),
+            },
+        );
+        let (mut state_overflow, _) = reduce(
+            state.clone(),
+            Event::ProofPack {
+                request_id: RequestId(2),
+                bytes: pack_293.bytes.clone(),
+            },
+        );
+        assert_eq!(
+            state_overflow.verified_tip().map(|h| h.height()),
+            Some(206_293)
+        );
+
+        // (1) TC-04: splice ceiling strictly below combined size clears anchor_proof -> AnchorTooLarge.
+        let mut anchor_slot = Some(TipProofBytes::Pack {
+            tip_height: 206_292,
+            bytes: pack_291_292.bytes.clone(),
+        });
+        let tight_limit = pack_291_292.bytes.len() + 1;
+        update_checkpoint_anchor_proof_pack(
+            &mut anchor_slot,
+            &cp_291,
+            206_293,
+            206_293,
+            pack_293.bytes.clone(),
+            tight_limit,
+        );
+        assert_eq!(anchor_slot, None);
+        state_overflow.anchor_proof = anchor_slot;
+        assert_eq!(state_overflow.on_save(), Err(SaveError::AnchorTooLarge));
+
+        // (2) TC-10: planting a shorter Some(Pack) ([206291, 206292]) against a 3-header cache
+        //     (tip #206,293) MUST ALSO fail closed with SaveError::AnchorTooLarge.
+        state_overflow.anchor_proof = Some(TipProofBytes::Pack {
+            tip_height: 206_292,
+            bytes: pack_291_292.bytes,
+        });
+        assert_eq!(state_overflow.on_save(), Err(SaveError::AnchorTooLarge));
+    }
+
+    #[test]
+    fn validate_filter_batch_for_range_enforces_checkpoint_filter_anchor() {
+        use super::validate_filter_batch_for_range;
+        use crate::checkpoint::{
+            Checkpoint, CheckpointAnchor, CheckpointProof, FilterAnchor, Network,
+        };
+        use crate::filter::{
+            compute_filter_header_chain, encode_filter_batch, BlockFilter, FilterError,
+            FilterHeader,
+        };
+        use crate::rpc::Identity;
+
+        let target = valid_target();
+        let h_59 = StubCacheHeader {
+            height: 40_959,
+            block_id: d(59),
+            parent: d(58),
+            target: target.clone(),
+            work: work_u8(59),
+            pow_kind: ProofKind::AiPow,
+        };
+        let h_60 = StubCacheHeader {
+            height: 40_960,
+            block_id: d(60),
+            parent: d(59),
+            target: target.clone(),
+            work: work_u8(60),
+            pow_kind: ProofKind::AiPow,
+        };
+        let h_61 = StubCacheHeader {
+            height: 40_961,
+            block_id: d(61),
+            parent: d(60),
+            target: target.clone(),
+            work: work_u8(61),
+            pow_kind: ProofKind::AiPow,
+        };
+        let h_62 = StubCacheHeader {
+            height: 40_962,
+            block_id: d(62),
+            parent: d(61),
+            target: target.clone(),
+            work: work_u8(62),
+            pow_kind: ProofKind::AiPow,
+        };
+        let mut cache = BTreeMap::new();
+        cache.insert(40_959, h_59);
+        cache.insert(40_960, h_60);
+        cache.insert(40_961, h_61);
+        cache.insert(40_962, h_62);
+
+        let f_59 = BlockFilter::encode(40_959, d(59), &[Identity::FirstName(d(100))])
+            .ok()
+            .unwrap_or_else(|| panic!("f_59"));
+        let f_60 = BlockFilter::encode(40_960, d(60), &[Identity::FirstName(d(101))])
+            .ok()
+            .unwrap_or_else(|| panic!("f_60"));
+        let f_61 = BlockFilter::encode(40_961, d(61), &[Identity::FirstName(d(102))])
+            .ok()
+            .unwrap_or_else(|| panic!("f_61"));
+        let f_62 = BlockFilter::encode(40_962, d(62), &[Identity::FirstName(d(103))])
+            .ok()
+            .unwrap_or_else(|| panic!("f_62"));
+
+        let fh_61 =
+            compute_filter_header_chain(FilterHeader::GENESIS_PREV, &[f_60.clone(), f_61.clone()])
+                .ok()
+                .unwrap_or_else(|| panic!("fh_61"));
+        let fa = FilterAnchor::new(40_960, fh_61)
+            .ok()
+            .unwrap_or_else(|| panic!("fa"));
+        let anchor = CheckpointAnchor::new(
+            Network::Mainnet,
+            40_961,
+            d(61),
+            d(60),
+            170_141_183_460_469_231,
+            1,
+            target,
+            work_u8(61),
+            Some(fa),
+        )
+        .ok()
+        .unwrap_or_else(|| panic!("anchor"));
+        let cp = Checkpoint::new(anchor, CheckpointProof::Pinned);
+
+        // 1. Included at fa.first_height [40960..=40962] passes.
+        let batch_inc = encode_filter_batch(&[f_60.clone(), f_61.clone(), f_62.clone()])
+            .ok()
+            .unwrap_or_else(|| panic!("encode inc"));
+        assert!(
+            validate_filter_batch_for_range(&cache, Some(&cp), 40_960, 40_962, &batch_inc).is_ok()
+        );
+
+        // 2. Tampered filter inside [40960..=40961] fails with FilterHeaderMismatch.
+        let f_60_tampered = BlockFilter::encode(40_960, d(60), &[Identity::FirstName(d(999))])
+            .ok()
+            .unwrap_or_else(|| panic!("f_60 tampered"));
+        let expected_tampered = compute_filter_header_chain(
+            FilterHeader::GENESIS_PREV,
+            &[f_60_tampered.clone(), f_61.clone()],
+        )
+        .ok()
+        .unwrap_or_else(|| panic!("tampered fh"));
+        let batch_tampered = encode_filter_batch(&[f_60_tampered, f_61.clone()])
+            .ok()
+            .unwrap_or_else(|| panic!("encode tampered"));
+        assert_eq!(
+            validate_filter_batch_for_range(&cache, Some(&cp), 40_960, 40_961, &batch_tampered),
+            Err(FilterError::FilterHeaderMismatch {
+                expected: fh_61,
+                observed: expected_tampered,
+            })
+        );
+
+        // 3. first_h < fa.first_height ([40959..=40961]) fails with RangeMismatch.
+        let batch_before = encode_filter_batch(&[f_59, f_60, f_61.clone()])
+            .ok()
+            .unwrap_or_else(|| panic!("encode before"));
+        assert_eq!(
+            validate_filter_batch_for_range(&cache, Some(&cp), 40_959, 40_961, &batch_before),
+            Err(FilterError::RangeMismatch {
+                expected_from: 40_960,
+                expected_to: 40_961,
+                observed_from: 40_959,
+                observed_to: 40_961,
+            })
+        );
+
+        // 4. Extended [40962] and mid-epoch [40961..=40962] (UncheckedWithoutPrev) pass.
+        let batch_ext = encode_filter_batch(core::slice::from_ref(&f_62))
+            .ok()
+            .unwrap_or_else(|| panic!("encode ext"));
+        assert!(
+            validate_filter_batch_for_range(&cache, Some(&cp), 40_962, 40_962, &batch_ext).is_ok()
+        );
+        let batch_mid = encode_filter_batch(&[f_61, f_62])
+            .ok()
+            .unwrap_or_else(|| panic!("encode mid"));
+        assert!(
+            validate_filter_batch_for_range(&cache, Some(&cp), 40_961, 40_962, &batch_mid).is_ok()
+        );
     }
 }

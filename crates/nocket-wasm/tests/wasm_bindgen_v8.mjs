@@ -22,6 +22,7 @@ if (!pkgDir || !packsDir) {
 
 const require = createRequire(import.meta.url);
 const {
+  decodeCheckpointJson,
   encodeGetBlockDetailsRequest,
   encodeGetTransactionDetailsRequest,
   kernelLimitsJson,
@@ -44,6 +45,12 @@ const packV5StarkTamper = readFileSync(
 const filter292Only = readFileSync(path.resolve(packsDir, "filter_206292_only.ngf1"));
 const rpcBlock292 = readFileSync(path.resolve(packsDir, "rpc_block_206292.bin"));
 const filtersMeta = JSON.parse(readFileSync(path.resolve(packsDir, "filters_e2e.json"), "utf8"));
+const cp291Nkc1 = readFileSync(path.resolve(packsDir, "checkpoint_206291.nkc1"));
+const cp292FaNkc1 = readFileSync(path.resolve(packsDir, "checkpoint_206292_with_fa.nkc1"));
+const cp291StarkNkc1 = readFileSync(path.resolve(packsDir, "checkpoint_206291_stark_v1.nkc1"));
+const checkpointsMeta = JSON.parse(
+  readFileSync(path.resolve(packsDir, "checkpoints_meta.json"), "utf8")
+);
 
 function assertThrowsJsonCode(fn, expectedCode, label) {
   let caught = null;
@@ -250,7 +257,25 @@ vane.free();
     limits.rpc_path_get_transaction_details,
     "/nockchain.public.v2.NockchainBlockService/GetTransactionDetails"
   );
-  assert.ok(Array.isArray(limits.scanner_error_codes) && limits.scanner_error_codes.length === 81);
+  assert.ok(Array.isArray(limits.scanner_error_codes) && limits.scanner_error_codes.length >= 81);
+  assert.equal(limits.nkc1_magic, "NKC1");
+  assert.equal(limits.max_checkpoint_anchor_bytes, 256);
+  assert.equal(limits.max_checkpoint_bytes, 524553);
+  assert.equal(limits.anchor_too_large_save_code, "anchor_too_large");
+  assert.deepEqual(limits.tamper_reducer_error_codes, [
+    "header_conflict_with_verified_cache",
+    "checkpoint_conflict",
+  ]);
+  assert.equal(limits.checkpoint_error_codes.length, 42);
+  assert.ok(limits.save_error_codes.includes("checkpoint_downgrade"));
+  assert.ok(limits.save_error_codes.includes("checkpoint_mismatch"));
+  assert.ok(limits.save_error_codes.includes("anchor_too_large"));
+  for (const code of limits.checkpoint_error_codes) {
+    assert.ok(
+      limits.scanner_error_codes.includes(code),
+      `scanner_error_codes missing checkpoint code ${code}`
+    );
+  }
 
   assert.deepEqual(
     Array.from(encodeGetBlockDetailsRequest(0n)),
@@ -338,6 +363,110 @@ vane.free();
 
   scanner.free();
   verifier.free();
+}
+
+// 11. T4 NKC1 Checkpoint WASM gate: decodeCheckpointJson, newWithCheckpoint, pinCheckpoint,
+//     checkpoint-anchored pack3 verification, anti-downgrade, and anti-swap in real Node V8.
+{
+  // (a) decodeCheckpointJson matches exact canonical JSON for Pinned and StarkV1.
+  assert.deepEqual(JSON.parse(decodeCheckpointJson(cp291Nkc1)), checkpointsMeta.cp_206291_json);
+  assert.deepEqual(
+    JSON.parse(decodeCheckpointJson(cp292FaNkc1)),
+    checkpointsMeta.cp_206292_with_fa_json
+  );
+  assert.deepEqual(
+    JSON.parse(decodeCheckpointJson(cp291StarkNkc1)),
+    checkpointsMeta.cp_206291_stark_v1_json
+  );
+
+  // (b) newWithCheckpoint rejects StarkV1 with unsupported_proof_kind.
+  assertThrowsJsonCode(
+    () => NocketWasm.newWithCheckpoint(1, 1, cp291StarkNkc1),
+    "unsupported_proof_kind",
+    "newWithCheckpoint StarkV1"
+  );
+
+  // (c) pinCheckpoint rejection restores state cleanly (no state poisoning).
+  const pinTester = new NocketWasm(1, 1);
+  assert.equal(pinTester.checkpointJson(), undefined);
+  assertThrowsJsonCode(
+    () => pinTester.pinCheckpoint(cp291StarkNkc1),
+    "invalid_checkpoint",
+    "pinCheckpoint StarkV1"
+  );
+  assert.equal(pinTester.checkpointJson(), undefined);
+  const pinnedJson = pinTester.pinCheckpoint(cp291Nkc1);
+  assert.deepEqual(JSON.parse(pinnedJson), checkpointsMeta.cp_206291_json);
+  assert.equal(pinTester.checkpointJson(), pinnedJson);
+  assertThrowsJsonCode(
+    () => pinTester.pinCheckpoint(cp292FaNkc1),
+    "checkpoint_already_pinned",
+    "pinCheckpoint second different checkpoint"
+  );
+  assert.equal(pinTester.checkpointJson(), pinnedJson);
+  pinTester.free();
+
+  // (d) Pinned #206,291 verifies pack3, rejects packV3 with checkpoint_conflict, round-trips
+  //     saveNks1 -> loadNks1WithCheckpoint, and refuses unpinned / mismatched NKS1.
+  const pinned = NocketWasm.newWithCheckpoint(1, 1, cp291Nkc1);
+  const badPackRes = JSON.parse(pinned.pokeProofPack(40, packV3));
+  assert.deepEqual(badPackRes, {
+    tag: "event_rejected",
+    request_id: 40,
+    code: "checkpoint_conflict",
+  });
+  const okPackRes = JSON.parse(pinned.pokeProofPack(41, pack3));
+  assert.equal(okPackRes.tag, "verified");
+  assert.equal(okPackRes.tip.height, 206293);
+  const savedPinned = pinned.saveNks1();
+  const reloadedPinned = NocketWasm.loadNks1WithCheckpoint(savedPinned, cp291Nkc1);
+  assert.equal(reloadedPinned.checkpointJson(), pinned.checkpointJson());
+  assert.equal(reloadedPinned.verifiedHeaderCount(), 3);
+  reloadedPinned.free();
+  pinned.free();
+
+  assertThrowsJsonCode(
+    () => NocketWasm.loadNks1WithCheckpoint(savedPinned, cp292FaNkc1),
+    "checkpoint_mismatch",
+    "loadNks1WithCheckpoint wrong checkpoint"
+  );
+  assertThrowsJsonCode(
+    () => NocketWasm.loadNks1WithCheckpoint(savedNks1, cp291Nkc1),
+    "checkpoint_downgrade",
+    "loadNks1WithCheckpoint unpinned NKS1"
+  );
+
+  // (e) planPack + unverifiedSuffixPack skips pre-checkpoint #206,291 when pinned at #206,292
+  //     inside pack3 and skips cached #206,291 on warm catch-up, preserving exact NKS1 parity.
+  const midPinned = NocketWasm.newWithCheckpoint(1, 1, cp292FaNkc1);
+  const midPlan = midPinned.planPack(42, pack3);
+  const midManifest = JSON.parse(midPlan.manifestJson());
+  assert.equal(midManifest.verify_from_index, 1);
+  const midSuffix = midPlan.unverifiedSuffixPack();
+  midPlan.free();
+  const midRes = JSON.parse(midPinned.pokeProofPack(42, midSuffix));
+  assert.equal(midRes.tag, "verified");
+  assert.equal(midRes.first_height, 206292);
+  assert.equal(midRes.last_height, 206293);
+  assert.equal(midRes.tip.verified_header_count, 2);
+  midPinned.free();
+
+  const warmPinned = NocketWasm.newWithCheckpoint(1, 1, cp291Nkc1);
+  assert.equal(JSON.parse(warmPinned.pokeProofPack(43, pack291)).tag, "verified");
+  const warmPlan = warmPinned.planPack(44, pack3);
+  assert.equal(JSON.parse(warmPlan.manifestJson()).verify_from_index, 1);
+  const warmSuffix = warmPlan.unverifiedSuffixPack();
+  warmPlan.free();
+  const warmRes = JSON.parse(warmPinned.pokeProofPack(44, warmSuffix));
+  assert.equal(warmRes.tag, "verified");
+  assert.equal(warmRes.first_height, 206292);
+  assert.equal(warmRes.last_height, 206293);
+  assert.equal(warmRes.tip.verified_header_count, 3);
+  const reloadedWarm = NocketWasm.loadNks1WithCheckpoint(warmPinned.saveNks1(), cp291Nkc1);
+  assert.equal(JSON.parse(reloadedWarm.verifiedTipJson()).height, 206293);
+  assert.equal(reloadedWarm.verifiedHeaderCount(), 2);
+  reloadedWarm.free();
+  warmPinned.free();
 }
 
 const elapsedMs = performance.now() - t0;

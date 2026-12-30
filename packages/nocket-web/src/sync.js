@@ -101,6 +101,7 @@ export function initSyncState(mirrorOrigin) {
     state: "idle",
     storage: "memory",
     mirrorOrigin,
+    checkpoint: null,
     tip: null,
     progress: null,
     blocks: null,
@@ -122,6 +123,7 @@ export function peekWorkerStatus(syncState) {
     state: syncState.state,
     storage: syncState.storage,
     mirrorOrigin: syncState.mirrorOrigin,
+    checkpoint: syncState.checkpoint,
     tip: syncState.tip,
     progress: syncState.progress,
     blocks: syncState.blocks,
@@ -153,6 +155,7 @@ export function reduce(state, event) {
       const next = withStatus(state, {
         state: event.tip !== null ? "verified" : "idle",
         storage: event.storage,
+        checkpoint: event.checkpoint ?? null,
         tip: event.tip,
         progress: null,
         blocks: verifiedBlocksForTip(event.tip),
@@ -262,6 +265,56 @@ export function reduce(state, event) {
             }),
           ],
         };
+      }
+
+      // 4b. Cold start with a pinned checkpoint: enforce checkpoint-relative staleness/gap/extension.
+      if (tip === null && state.checkpoint !== null) {
+        const cp = state.checkpoint;
+        if (manifest.tail.lastHeight < cp.height) {
+          const next = withStatus(state, {
+            state: "error",
+            lastCheckedAtMs: nowMs,
+            error: Object.freeze({
+              kind: "vane",
+              code: "stale_mirror",
+              detail: `mirror tip ${manifest.tail.lastHeight} is behind pinned checkpoint ${cp.height}`,
+            }),
+            pending: null,
+          });
+          return { state: next, cards: [emitCard(next)] };
+        }
+        if (manifest.tail.firstHeight > cp.height + 1n) {
+          const next = withStatus(state, {
+            state: "error",
+            lastCheckedAtMs: nowMs,
+            error: Object.freeze({
+              kind: "vane",
+              code: "disconnected_gap",
+              detail: `mirror tail starts at ${manifest.tail.firstHeight}, beyond pinned checkpoint ${cp.height} + 1`,
+            }),
+            pending: null,
+          });
+          return { state: next, cards: [emitCard(next)] };
+        }
+        if (
+          manifest.tail.lastHeight === cp.height + 1n ||
+          manifest.tail.lastHeight === cp.height
+        ) {
+          const pending = Object.freeze({ manifest, kind: "latest_block", requestId: null });
+          const next = withStatus(state, { pending });
+          return {
+            state: next,
+            cards: [
+              Object.freeze({
+                type: "fetch_pack",
+                kind: "latest_block",
+                path: manifest.latestBlock.path,
+                expectedByteLen: manifest.latestBlock.byteLen,
+                expectedSha256: manifest.latestBlock.sha256,
+              }),
+            ],
+          };
+        }
       }
 
       // 5. Cold start (`tip === null`) OR overlapping/contiguous multi-block tail catch-up.
@@ -384,11 +437,13 @@ export function reduce(state, event) {
           };
         }
         const verifiedHeaderCount =
-          state.tip === null
-            ? Number(outcome.lastHeight - outcome.firstHeight + 1n)
-            : outcome.lastHeight > state.tip.height
-              ? state.tip.verifiedHeaderCount + Number(outcome.lastHeight - state.tip.height)
-              : state.tip.verifiedHeaderCount;
+          state.checkpoint !== null
+            ? outcome.tip.verifiedHeaderCount
+            : state.tip === null
+              ? Number(outcome.lastHeight - outcome.firstHeight + 1n)
+              : outcome.lastHeight > state.tip.height
+                ? state.tip.verifiedHeaderCount + Number(outcome.lastHeight - state.tip.height)
+                : state.tip.verifiedHeaderCount;
         const verifiedTip = Object.freeze({
           ...outcome.tip,
           verifiedHeaderCount,
@@ -438,7 +493,7 @@ export function reduce(state, event) {
       if (outcome.tag === "event_rejected") {
         if (
           outcome.error.kind === "kernel_event_rejected" &&
-          outcome.error.code === "header_conflict_with_verified_cache"
+          outcome.error.isTamper === true
         ) {
           const next = withStatus(state, {
             state: "tamper_detected",

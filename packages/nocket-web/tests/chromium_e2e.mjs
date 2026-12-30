@@ -545,6 +545,7 @@ const rpc1 = params.get("rpc1");
 const rpc2 = params.get("rpc2");
 const watchParam = params.get("watch");
 const pollMsParam = params.get("pollMs");
+const checkpointHex = params.get("checkpoint");
 
 const options = {
   workerUrl: "/nocket/worker.js",
@@ -553,6 +554,14 @@ const options = {
   lockName,
   channelName,
 };
+
+if (checkpointHex) {
+  const bytes = new Uint8Array(checkpointHex.length / 2);
+  for (let i = 0; i < bytes.length; i += 1) {
+    bytes[i] = Number.parseInt(checkpointHex.slice(i * 2, i * 2 + 2), 16);
+  }
+  options.checkpoint = bytes;
+}
 
 if (rpc1 && rpc2) {
   const filters = {
@@ -1454,9 +1463,92 @@ async function main() {
       );
     });
 
+    // --- Profile 6: Checkpoint-pinned verification, OPFS reload persistence, & conflict tamper ---
+    const cp291Bytes = readFileSync(path.resolve(packsDir, "checkpoint_206291.nkc1"));
+    const cp291Hex = Buffer.from(cp291Bytes).toString("hex");
+    const cpMeta = JSON.parse(readFileSync(path.resolve(packsDir, "checkpoints_meta.json"), "utf8"));
+    const expectedCp291Id = cpMeta.cp_206291_json.checkpoint_id;
+    mirror.registerPack(`packs/v1/tails/206291-206291-${PACK_V3.prefix}.npk1`, PACK_V3.bytes);
+    mirror.registerPack(`packs/v1/blocks/206291-${PACK_V3.prefix}.npk1`, PACK_V3.bytes);
+
+    await runWithFreshProfile(chromeBin, async (cdp) => {
+      mirror.setHeadJson(
+        buildHeadJson({
+          firstHeight: 206291,
+          lastHeight: 206293,
+          aipowCount: 2,
+          zkpowCount: 1,
+          tipBlockId: ID_206293,
+          tail: PACK_3,
+          latest: PACK_3,
+        })
+      );
+
+      const cpPageUrl = `${app.origin}/?mirror=${encodeURIComponent(mirror.origin)}&checkpoint=${cp291Hex}`;
+      const tab1 = await openTab(cdp, cpPageUrl);
+      const sPinned = await waitForStatus(
+        cdp,
+        tab1.sessionId,
+        's.state === "verified" && s.tip && s.tip.height === 206293n && s.checkpoint !== null',
+        120_000,
+        "Checkpoint Scenario 16a (pinned cold verify)"
+      );
+      assert.equal(sPinned.checkpoint.checkpointId, expectedCp291Id);
+      assert.equal(sPinned.checkpoint.height, "206291n");
+      assert.equal(sPinned.storage, "opfs");
+      await closeTab(cdp, tab1.targetId);
+
+      // Scenario 16b: Reload restores exact pinned checkpoint & all 3 verified headers from scoped OPFS with 0 pack fetches.
+      const packReqsBeforeReload = mirror.npk1Count();
+      const tab2 = await openTab(cdp, cpPageUrl);
+      const sReload = await waitForStatus(
+        cdp,
+        tab2.sessionId,
+        's.state === "verified" && s.restoredFromOpfs === true && s.tip && s.tip.height === 206293n && s.checkpoint !== null',
+        120_000,
+        "Checkpoint Scenario 16b (pinned OPFS reload)"
+      );
+      assert.equal(sReload.checkpoint.checkpointId, expectedCp291Id);
+      assert.equal(sReload.tip.verifiedHeaderCount, 3);
+      assert.equal(
+        mirror.npk1Count(),
+        packReqsBeforeReload,
+        "checkpoint OPFS reload must not re-download packs"
+      );
+      await closeTab(cdp, tab2.targetId);
+    });
+
+    await runWithFreshProfile(chromeBin, async (cdp) => {
+      // Scenario 17: Conflicting pack served under pinned #206,291 fails closed with tamper_detected.
+      mirror.setHeadJson(
+        buildHeadJson({
+          firstHeight: 206291,
+          lastHeight: 206291,
+          aipowCount: 1,
+          zkpowCount: 0,
+          tipBlockId: exactId291,
+          tail: PACK_V3,
+          latest: PACK_V3,
+        })
+      );
+      const cpPageUrl = `${app.origin}/?mirror=${encodeURIComponent(mirror.origin)}&checkpoint=${cp291Hex}`;
+      const tab = await openTab(cdp, cpPageUrl);
+      const sTamper = await waitForStatus(
+        cdp,
+        tab.sessionId,
+        's.state === "tamper_detected"',
+        30_000,
+        "Checkpoint Scenario 17 (conflicting pack tamper_detected)"
+      );
+      assert.equal(sTamper.checkpoint.checkpointId, expectedCp291Id);
+      assert.equal(sTamper.error.code, "checkpoint_conflict");
+      assert.equal(sTamper.error.isTamper, true);
+      await closeTab(cdp, tab.targetId);
+    });
+
     const totalS = ((performance.now() - tStart) / 1000).toFixed(1);
     console.log(
-      `nocket-web Chromium E2E OK (15/15 PoW + private filter + worker control-plane scenarios under strict CSP) in ${totalS}s ` +
+      `nocket-web Chromium E2E OK (17/17 PoW + private filter + checkpoint + worker control-plane scenarios under strict CSP) in ${totalS}s ` +
         `(AiPow #206,291=${cold291Ms.toFixed(1)}ms, ZkPow V5 #206,292=${inc292Ms.toFixed(1)}ms, 3-block mixed=${pack3Ms.toFixed(1)}ms)`
     );
   } finally {

@@ -10,6 +10,10 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use nocket_core::checkpoint::{
+    format_bignum_be_hex, Checkpoint, CheckpointError, MAX_CHECKPOINT_ANCHOR_BYTES,
+    MAX_CHECKPOINT_BYTES, NKC1_MAGIC,
+};
 use nocket_core::filter::{
     FilterHeader, FILTER_EPOCH_SIZE, MAX_FILTERS_PER_BATCH, MAX_FILTER_BATCH_BYTES,
     MAX_WATCHLIST_LEN, NGF1_MAGIC,
@@ -20,7 +24,7 @@ use nocket_core::reducer::{
     SaveError, MAX_HEADERS_PER_PACK, MAX_PROOF_PACK_BYTES, MAX_SAVE_BYTES, NKS1_MAGIC,
 };
 use nocket_core::rpc::{RpcKind, MAX_RPC_REPLY_BYTES};
-use nocket_core::{BigNum, Header, ProofKind, VerifyError, MAX_BASE58_LEN, MAX_TXS_PER_BLOCK};
+use nocket_core::{Header, ProofKind, VerifyError, MAX_BASE58_LEN, MAX_TXS_PER_BLOCK};
 
 use crate::filters::{
     scanner_error_codes, MAX_CONCURRENT_TX_ROUNDS, MAX_GRPC_WEB_RESPONSE_BYTES,
@@ -31,13 +35,15 @@ use crate::filters::{
 pub const DEFAULT_REQUIRED_K: u16 = 1;
 pub const DEFAULT_UPSTREAM_COUNT: u16 = 1;
 
-/// Export authoritative kernel bounds, default policy, `NKS1` magic, and closed error-code
-/// catalogs so browser vanes never maintain shadow copies (`TC-02`, `TC-12`).
+/// Export authoritative kernel bounds, default policy, `NKS1`/`NGF1`/`NKC1` magic, and closed
+/// error-code catalogs so browser vanes never maintain shadow copies (`TC-02`, `TC-12`).
 pub fn kernel_limits_json() -> String {
     let magic = core::str::from_utf8(NKS1_MAGIC)
         .unwrap_or_else(|_| unreachable!("NKS1_MAGIC is valid ASCII"));
     let ngf1_magic = core::str::from_utf8(NGF1_MAGIC)
         .unwrap_or_else(|_| unreachable!("NGF1_MAGIC is valid ASCII"));
+    let nkc1_magic = core::str::from_utf8(NKC1_MAGIC)
+        .unwrap_or_else(|_| unreachable!("NKC1_MAGIC is valid ASCII"));
     let filter_genesis_prev_hex = FilterHeader::GENESIS_PREV.to_hex();
     let rpc_path_get_block_details = RpcKind::GetBlockDetails.grpc_path();
     let rpc_path_get_transaction_details = RpcKind::GetTransactionDetails.grpc_path();
@@ -45,9 +51,33 @@ pub fn kernel_limits_json() -> String {
     let reducer_codes = format_json_str_array(REDUCER_ERROR_CODES);
     let derived_scanner_codes = scanner_error_codes();
     let scanner_codes = format_json_str_array(&derived_scanner_codes);
+    let derived_checkpoint_codes = dedup_codes(&[CHECKPOINT_ERROR_CODES]);
+    let checkpoint_codes = format_json_str_array(&derived_checkpoint_codes);
+    let derived_save_codes = save_error_codes();
+    let save_codes = format_json_str_array(&derived_save_codes);
+    let anchor_too_large_save_code = save_error_code(&SaveError::AnchorTooLarge);
+    let tamper_reducer_codes = format_json_str_array(TAMPER_REDUCER_ERROR_CODES);
     format!(
-        "{{\"max_proof_pack_bytes\":{MAX_PROOF_PACK_BYTES},\"max_headers_per_pack\":{MAX_HEADERS_PER_PACK},\"max_save_bytes\":{MAX_SAVE_BYTES},\"max_base58_len\":{MAX_BASE58_LEN},\"nks1_magic\":\"{magic}\",\"default_required_k\":{DEFAULT_REQUIRED_K},\"default_upstream_count\":{DEFAULT_UPSTREAM_COUNT},\"verify_error_codes\":{verify_codes},\"reducer_error_codes\":{reducer_codes},\"filter_epoch_size\":{FILTER_EPOCH_SIZE},\"max_filter_batch_bytes\":{MAX_FILTER_BATCH_BYTES},\"max_filters_per_batch\":{MAX_FILTERS_PER_BATCH},\"max_watchlist_len\":{MAX_WATCHLIST_LEN},\"max_rpc_reply_bytes\":{MAX_RPC_REPLY_BYTES},\"max_grpc_web_trailers_bytes\":{MAX_GRPC_WEB_TRAILERS_BYTES},\"max_grpc_web_response_bytes\":{MAX_GRPC_WEB_RESPONSE_BYTES},\"max_concurrent_tx_rounds\":{MAX_CONCURRENT_TX_ROUNDS},\"max_txs_per_block\":{MAX_TXS_PER_BLOCK},\"max_upstreams\":{MAX_UPSTREAMS},\"ngf1_magic\":\"{ngf1_magic}\",\"filter_genesis_prev_hex\":\"{filter_genesis_prev_hex}\",\"rpc_path_get_block_details\":\"{rpc_path_get_block_details}\",\"rpc_path_get_transaction_details\":\"{rpc_path_get_transaction_details}\",\"scanner_error_codes\":{scanner_codes}}}"
+        "{{\"max_proof_pack_bytes\":{MAX_PROOF_PACK_BYTES},\"max_headers_per_pack\":{MAX_HEADERS_PER_PACK},\"max_save_bytes\":{MAX_SAVE_BYTES},\"max_base58_len\":{MAX_BASE58_LEN},\"nks1_magic\":\"{magic}\",\"default_required_k\":{DEFAULT_REQUIRED_K},\"default_upstream_count\":{DEFAULT_UPSTREAM_COUNT},\"verify_error_codes\":{verify_codes},\"reducer_error_codes\":{reducer_codes},\"filter_epoch_size\":{FILTER_EPOCH_SIZE},\"max_filter_batch_bytes\":{MAX_FILTER_BATCH_BYTES},\"max_filters_per_batch\":{MAX_FILTERS_PER_BATCH},\"max_watchlist_len\":{MAX_WATCHLIST_LEN},\"max_rpc_reply_bytes\":{MAX_RPC_REPLY_BYTES},\"max_grpc_web_trailers_bytes\":{MAX_GRPC_WEB_TRAILERS_BYTES},\"max_grpc_web_response_bytes\":{MAX_GRPC_WEB_RESPONSE_BYTES},\"max_concurrent_tx_rounds\":{MAX_CONCURRENT_TX_ROUNDS},\"max_txs_per_block\":{MAX_TXS_PER_BLOCK},\"max_upstreams\":{MAX_UPSTREAMS},\"ngf1_magic\":\"{ngf1_magic}\",\"filter_genesis_prev_hex\":\"{filter_genesis_prev_hex}\",\"rpc_path_get_block_details\":\"{rpc_path_get_block_details}\",\"rpc_path_get_transaction_details\":\"{rpc_path_get_transaction_details}\",\"scanner_error_codes\":{scanner_codes},\"nkc1_magic\":\"{nkc1_magic}\",\"max_checkpoint_anchor_bytes\":{MAX_CHECKPOINT_ANCHOR_BYTES},\"max_checkpoint_bytes\":{MAX_CHECKPOINT_BYTES},\"checkpoint_error_codes\":{checkpoint_codes},\"save_error_codes\":{save_codes},\"anchor_too_large_save_code\":\"{anchor_too_large_save_code}\",\"tamper_reducer_error_codes\":{tamper_reducer_codes}}}"
     )
+}
+
+/// Decode an untrusted `NKC1` checkpoint blob into its canonical JSON audit projection.
+pub fn decode_checkpoint_json(bytes: &[u8]) -> Result<String, VaneError> {
+    let cp = Checkpoint::decode_nkc1(bytes).map_err(VaneError::Checkpoint)?;
+    Ok(cp.to_json())
+}
+
+fn dedup_codes(tables: &[&[&'static str]]) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for table in tables {
+        for &code in *table {
+            if !out.contains(&code) {
+                out.push(code);
+            }
+        }
+    }
+    out
 }
 
 fn format_json_str_array(items: &[&str]) -> String {
@@ -64,11 +94,14 @@ fn format_json_str_array(items: &[&str]) -> String {
     out
 }
 
-/// Closed fail-closed error enum returned by [`NocketVane`] constructor and `NKS1` save/load.
+/// Closed fail-closed error enum returned by [`NocketVane`] constructors, checkpoint pinning,
+/// and `NKS1` save/load.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VaneError {
     Policy(KofNError),
     Save(SaveError),
+    Checkpoint(CheckpointError),
+    Reducer(ReducerError),
 }
 
 impl VaneError {
@@ -76,6 +109,8 @@ impl VaneError {
         match self {
             Self::Policy(err) => kofn_error_code(err),
             Self::Save(err) => save_error_code(err),
+            Self::Checkpoint(err) => checkpoint_error_code(err),
+            Self::Reducer(err) => reducer_error_code(err),
         }
     }
 
@@ -122,6 +157,13 @@ impl VanePackPlan {
             .entry_pack(idx)
             .map_err(|err| format!("{{\"code\":\"{}\"}}", verify_error_code(&err)))
     }
+
+    /// Frame the unverified suffix `entries[verify_from_index..]` into one canonical `NPK1` pack.
+    pub fn unverified_suffix_pack(&self) -> Result<Vec<u8>, String> {
+        self.inner
+            .unverified_suffix_pack()
+            .map_err(|err| format!("{{\"code\":\"{}\"}}", verify_error_code(&err)))
+    }
 }
 
 /// Pure stateful browser vane wrapping [`KernelState`] with zero I/O or FFI types.
@@ -132,14 +174,23 @@ pub struct NocketVane {
 impl NocketVane {
     /// Initialize an empty verifier kernel with `required_k`-of-`upstream_count` policy.
     pub fn new(required_k: u16, upstream_count: u16) -> Result<Self, VaneError> {
-        if usize::from(upstream_count) > MAX_UPSTREAMS {
-            return Err(VaneError::Policy(KofNError::TooManyUpstreams));
-        }
-        let upstreams: Vec<UpstreamId> = (0..upstream_count).map(UpstreamId).collect();
-        let policy = KofN::new(usize::from(required_k), upstreams).map_err(VaneError::Policy)?;
+        let policy = build_kofn_policy(required_k, upstream_count)?;
         Ok(Self {
             state: Some(KernelState::init(policy, SkewPolicy::default_policy())),
         })
+    }
+
+    /// Initialize an empty verifier kernel pinned to a validated `NKC1` checkpoint.
+    pub fn new_with_checkpoint(
+        required_k: u16,
+        upstream_count: u16,
+        checkpoint_nkc1: &[u8],
+    ) -> Result<Self, VaneError> {
+        let policy = build_kofn_policy(required_k, upstream_count)?;
+        let cp = Checkpoint::decode_nkc1(checkpoint_nkc1).map_err(VaneError::Checkpoint)?;
+        let state = KernelState::init_with_checkpoint(policy, SkewPolicy::default_policy(), cp)
+            .map_err(VaneError::Checkpoint)?;
+        Ok(Self { state: Some(state) })
     }
 
     /// Restore a verifier kernel from opaque `NKS1` bytes, cryptographically re-verifying any
@@ -147,6 +198,54 @@ impl NocketVane {
     pub fn load_nks1(bytes: &[u8]) -> Result<Self, VaneError> {
         let state = KernelState::on_load(bytes).map_err(VaneError::Save)?;
         Ok(Self { state: Some(state) })
+    }
+
+    /// Restore a verifier kernel from opaque `NKS1` bytes while enforcing an exact `NKC1`
+    /// checkpoint pin (anti-downgrade and anti-swap fail closed before STARK verification).
+    pub fn load_nks1_with_checkpoint(
+        nks1_bytes: &[u8],
+        checkpoint_nkc1: &[u8],
+    ) -> Result<Self, VaneError> {
+        let cp = Checkpoint::decode_nkc1(checkpoint_nkc1).map_err(VaneError::Checkpoint)?;
+        let state =
+            KernelState::on_load_with_checkpoint(nks1_bytes, &cp).map_err(VaneError::Save)?;
+        Ok(Self { state: Some(state) })
+    }
+
+    /// Pin an `NKC1` checkpoint onto this kernel via `Event::PinCheckpoint`, returning the
+    /// pinned checkpoint JSON on success and always preserving kernel usability on rejection.
+    pub fn pin_checkpoint(&mut self, checkpoint_nkc1: Vec<u8>) -> Result<String, VaneError> {
+        let Some(state) = self.state.take() else {
+            unreachable!("nocket-wasm vane state poisoned");
+        };
+        let (next_state, cards) = reduce(
+            state,
+            Event::PinCheckpoint {
+                bytes: checkpoint_nkc1,
+            },
+        );
+        self.state = Some(next_state);
+        match cards.as_slice() {
+            [] => match self.state_ref().checkpoint() {
+                Some(cp) => Ok(cp.to_json()),
+                None => unreachable!("Event::PinCheckpoint succeeded without setting checkpoint"),
+            },
+            [Card::EventRejected {
+                request_id: None,
+                reason,
+            }] => Err(VaneError::Reducer(reason.clone())),
+            _ => unreachable!("Event::PinCheckpoint returned unexpected card"),
+        }
+    }
+
+    /// Peek the currently pinned checkpoint as canonical JSON, or `None` if unpinned.
+    pub fn checkpoint_json(&self) -> Option<String> {
+        self.state_ref().checkpoint().map(Checkpoint::to_json)
+    }
+
+    /// Peek the currently pinned checkpoint for internal cross-vane enforcement.
+    pub(crate) fn checkpoint(&self) -> Option<&Checkpoint> {
+        self.state_ref().checkpoint()
     }
 
     /// Serialize kernel policy, watchlist, and raw untrusted anchor proof bytes into `NKS1`.
@@ -237,25 +336,12 @@ impl NocketVane {
     }
 }
 
-/// Format a canonical [`BigNum`] as trimmed **big-endian** lowercase hex (`"0x0"`, `"0xff"`, `"0x100"`)
-/// so JavaScript `BigInt(hex)` parses exact arbitrary-precision work monotonically (`SEC-01`).
-pub(crate) fn format_bignum_be_hex(bn: &BigNum) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let le = bn.as_le_bytes();
-    if le.len() == 1 && le[0] == 0 {
-        return String::from("0x0");
+fn build_kofn_policy(required_k: u16, upstream_count: u16) -> Result<KofN, VaneError> {
+    if usize::from(upstream_count) > MAX_UPSTREAMS {
+        return Err(VaneError::Policy(KofNError::TooManyUpstreams));
     }
-    let mut out = String::with_capacity(2 + le.len() * 2);
-    out.push_str("0x");
-    for (idx, &byte) in le.iter().rev().enumerate() {
-        let hi = byte >> 4;
-        let lo = byte & 0x0f;
-        if idx > 0 || hi != 0 {
-            out.push(HEX[usize::from(hi)] as char);
-        }
-        out.push(HEX[usize::from(lo)] as char);
-    }
-    out
+    let upstreams: Vec<UpstreamId> = (0..upstream_count).map(UpstreamId).collect();
+    KofN::new(usize::from(required_k), upstreams).map_err(VaneError::Policy)
 }
 
 fn pow_kind_tag(kind: ProofKind) -> &'static str {
@@ -303,14 +389,76 @@ error_code_table!(pub(crate) KOFN_ERROR_CODES, pub(crate) kofn_error_code, KofNE
     KofNError::DuplicateUpstream(_) => "duplicate_upstream",
 });
 
-const fn save_error_code(err: &SaveError) -> &'static str {
-    match err {
+error_code_table!(pub(crate) CHECKPOINT_ERROR_CODES, pub(crate) checkpoint_error_code, CheckpointError => {
+    CheckpointError::PayloadTooLarge => "payload_too_large",
+    CheckpointError::Truncated => "truncated",
+    CheckpointError::BadMagic => "bad_magic",
+    CheckpointError::UnsupportedSchemaVersion(_) => "unsupported_schema_version",
+    CheckpointError::UnsupportedNetwork(_) => "unsupported_network",
+    CheckpointError::InvalidDigest(_) => "invalid_digest",
+    CheckpointError::InvalidBigNum(_) => "invalid_bignum",
+    CheckpointError::ZeroTarget => "zero_target",
+    CheckpointError::TargetAboveMax => "target_above_max",
+    CheckpointError::ZeroAccumulatedWork => "zero_accumulated_work",
+    CheckpointError::SelfParentCycle => "self_parent_cycle",
+    CheckpointError::InvalidFilterAnchorTag(_) => "invalid_filter_anchor_tag",
+    CheckpointError::UnalignedFilterFirstHeight { .. } => "unaligned_filter_first_height",
+    CheckpointError::ZeroFilterHeader => "zero_filter_header",
+    CheckpointError::FilterAnchorAfterCheckpoint { .. } => "filter_anchor_after_checkpoint",
+    CheckpointError::UnknownProofTag(_) => "unknown_proof_tag",
+    CheckpointError::EmptyProofPayload => "empty_proof_payload",
+    CheckpointError::ProofTooLarge => "proof_too_large",
+    CheckpointError::TrailingBytes => "trailing_bytes",
+    CheckpointError::InvalidCheckpointIdHex => "invalid_checkpoint_id_hex",
+    CheckpointError::UnsupportedProofKind => "unsupported_proof_kind",
+    CheckpointError::PackTooLarge => "pack_too_large",
+    CheckpointError::EmptyHeaders => "empty_headers",
+    CheckpointError::TooManyHeaders => "too_many_headers",
+    CheckpointError::NonContiguousHeaders { .. } => "non_contiguous_headers",
+    CheckpointError::DiscontinuousRange { .. } => "discontinuous_range",
+    CheckpointError::BlockIdMismatch => "block_id_mismatch",
+    CheckpointError::ParentMismatch => "parent_mismatch",
+    CheckpointError::TimestampMismatch => "timestamp_mismatch",
+    CheckpointError::EpochCounterMismatch => "epoch_counter_mismatch",
+    CheckpointError::TargetMismatch => "target_mismatch",
+    CheckpointError::WorkMismatch => "work_mismatch",
+    CheckpointError::Verify(_) => "verify_failed",
+    CheckpointError::MissingFilterAnchor => "missing_filter_anchor",
+    CheckpointError::MissingPrevFilterHeader => "missing_prev_filter_header",
+    CheckpointError::InvalidFilterGenesisPrev => "invalid_filter_genesis_prev",
+    CheckpointError::UnexpectedPrevFilterHeader => "unexpected_prev_filter_header",
+    CheckpointError::FilterAnchorFirstHeightMismatch { .. } => "filter_anchor_first_height_mismatch",
+    CheckpointError::DiscontinuousFilterRange { .. } => "discontinuous_filter_range",
+    CheckpointError::FilterBlockIdMismatch { .. } => "filter_block_id_mismatch",
+    CheckpointError::FilterHeaderMismatch { .. } => "filter_header_mismatch",
+    CheckpointError::Filter(_) => "filter_error",
+});
+
+macro_rules! delegating_error_code_table {
+    (
+        $const_name:ident, $fn_name:ident, $ty:ty => {
+            own: { $( $own_pat:pat => $own_code:expr, )+ },
+            delegate: { $( $del_pat:pat => $del_expr:expr, )+ },
+        }
+    ) => {
+        const $const_name: &[&str] = &[ $( $own_code ),+ ];
+
+        const fn $fn_name(err: &$ty) -> &'static str {
+            match err {
+                $( $own_pat => $own_code, )+
+                $( $del_pat => $del_expr, )+
+            }
+        }
+    };
+}
+
+delegating_error_code_table!(SAVE_OWN_ERROR_CODES, save_error_code, SaveError => {
+    own: {
         SaveError::PayloadTooLarge => "payload_too_large",
         SaveError::Truncated => "truncated",
         SaveError::BadMagic => "bad_magic",
         SaveError::TrailingBytes => "trailing_bytes",
         SaveError::InvalidUpstreamOrder => "invalid_upstream_order",
-        SaveError::InvalidPolicy(e) => kofn_error_code(e),
         SaveError::WatchlistTooLarge => "watchlist_too_large",
         SaveError::WatchlistExceedsPayload => "watchlist_exceeds_payload",
         SaveError::UnknownWatchTag(_) => "unknown_watch_tag",
@@ -322,8 +470,27 @@ const fn save_error_code(err: &SaveError) -> &'static str {
         SaveError::AnchorTooLarge => "anchor_too_large",
         SaveError::TooManyPackHeaders => "too_many_pack_headers",
         SaveError::Verify(_) => "verify_failed",
-    }
+        SaveError::CheckpointDowngrade => "checkpoint_downgrade",
+        SaveError::CheckpointMismatch { .. } => "checkpoint_mismatch",
+    },
+    delegate: {
+        SaveError::InvalidPolicy(e) => kofn_error_code(e),
+        SaveError::Checkpoint(e) => checkpoint_error_code(e),
+    },
+});
+
+fn save_error_codes() -> Vec<&'static str> {
+    dedup_codes(&[
+        SAVE_OWN_ERROR_CODES,
+        KOFN_ERROR_CODES,
+        CHECKPOINT_ERROR_CODES,
+    ])
 }
+
+const CODE_HEADER_CONFLICT: &str = "header_conflict_with_verified_cache";
+const CODE_CHECKPOINT_CONFLICT: &str = "checkpoint_conflict";
+
+pub const TAMPER_REDUCER_ERROR_CODES: &[&str] = &[CODE_HEADER_CONFLICT, CODE_CHECKPOINT_CONFLICT];
 
 error_code_table!(pub REDUCER_ERROR_CODES, reducer_error_code, ReducerError => {
     ReducerError::WatchlistTooLarge => "watchlist_too_large",
@@ -341,7 +508,10 @@ error_code_table!(pub REDUCER_ERROR_CODES, reducer_error_code, ReducerError => {
     ReducerError::PayloadTooLarge => "payload_too_large",
     ReducerError::TooManyPackHeaders => "too_many_pack_headers",
     ReducerError::DisconnectedProofPack => "disconnected_proof_pack",
-    ReducerError::HeaderConflictWithVerifiedCache { .. } => "header_conflict_with_verified_cache",
+    ReducerError::HeaderConflictWithVerifiedCache { .. } => CODE_HEADER_CONFLICT,
+    ReducerError::InvalidCheckpoint(_) => "invalid_checkpoint",
+    ReducerError::CheckpointAlreadyPinned { .. } => "checkpoint_already_pinned",
+    ReducerError::CheckpointConflict(_) => CODE_CHECKPOINT_CONFLICT,
 });
 
 error_code_table!(pub VERIFY_ERROR_CODES, verify_error_code, VerifyError => {
@@ -406,14 +576,20 @@ error_code_table!(pub VERIFY_ERROR_CODES, verify_error_code, VerifyError => {
 mod tests {
     use alloc::vec;
 
+    use nocket_core::checkpoint::{CheckpointAnchor, CheckpointProof, Network, StarkV1Proof};
     use nocket_core::reducer::{pack_verified_pages, MAX_PROOF_PACK_BYTES};
+    use nocket_core::BigNum;
 
     use super::*;
 
     const MAINNET_147499_ZKPOW: &[u8] =
         include_bytes!("../../nocket-pow/tests/fixtures/mainnet_zkpow_147499.jam");
+    const MAINNET_206291_AIPOW: &[u8] =
+        include_bytes!("../../nocket-pow/tests/fixtures/mainnet_aipow_206291.jam");
     const MAINNET_206292_ZKPOW: &[u8] =
         include_bytes!("../../nocket-pow/tests/fixtures/mainnet_zkpow_206292.jam");
+    const MAINNET_206293_AIPOW: &[u8] =
+        include_bytes!("../../nocket-pow/tests/fixtures/mainnet_aipow_206293.jam");
 
     fn ok<T, E: core::fmt::Debug>(res: Result<T, E>, ctx: &str) -> T {
         match res {
@@ -453,8 +629,31 @@ mod tests {
             "\"rpc_path_get_transaction_details\":\"/nockchain.public.v2.NockchainBlockService/GetTransactionDetails\""
         ));
 
-        assert_eq!(REDUCER_ERROR_CODES.len(), 16);
+        assert!(json.contains("\"nkc1_magic\":\"NKC1\""));
+        assert!(json.contains("\"max_checkpoint_anchor_bytes\":256"));
+        assert!(json.contains("\"max_checkpoint_bytes\":524553"));
+        assert!(json.contains("\"anchor_too_large_save_code\":\"anchor_too_large\""));
+        assert!(json.contains(
+            "\"tamper_reducer_error_codes\":[\"header_conflict_with_verified_cache\",\"checkpoint_conflict\"]"
+        ));
+
+        assert_eq!(REDUCER_ERROR_CODES.len(), 19);
         assert_eq!(VERIFY_ERROR_CODES.len(), 55);
+        assert_eq!(CHECKPOINT_ERROR_CODES.len(), 42);
+        for (i, a) in CHECKPOINT_ERROR_CODES.iter().enumerate() {
+            assert!(!a.is_empty());
+            assert!(!CHECKPOINT_ERROR_CODES[i + 1..].contains(a));
+            assert!(json.contains(&format!("\"{a}\"")));
+        }
+        let derived_save = save_error_codes();
+        assert!(derived_save.contains(&"checkpoint_downgrade"));
+        assert!(derived_save.contains(&"checkpoint_mismatch"));
+        assert!(derived_save.contains(&"anchor_too_large"));
+        for (i, a) in derived_save.iter().enumerate() {
+            assert!(!a.is_empty());
+            assert!(!derived_save[i + 1..].contains(a));
+            assert!(json.contains(&format!("\"{a}\"")));
+        }
         for (i, a) in REDUCER_ERROR_CODES.iter().enumerate() {
             assert!(!a.is_empty());
             assert!(!REDUCER_ERROR_CODES[i + 1..].contains(a));
@@ -664,6 +863,126 @@ mod tests {
             Some(String::from(
                 "{\"tag\":\"event_rejected\",\"request_id\":11,\"code\":\"disconnected_proof_pack\"}"
             ))
+        );
+    }
+
+    #[test]
+    fn vane_checkpoint_decode_pin_roundtrip_and_anti_downgrade() {
+        let h_291 = ok(nocket_pow::verify_page(MAINNET_206291_AIPOW), "verify 291");
+        let h_292 = ok(nocket_pow::verify_page(MAINNET_206292_ZKPOW), "verify 292");
+        let cp_291 = Checkpoint::new(
+            ok(
+                CheckpointAnchor::from_header(Network::Mainnet, &h_291, None),
+                "anchor 291",
+            ),
+            CheckpointProof::Pinned,
+        );
+        let cp_292 = Checkpoint::new(
+            ok(
+                CheckpointAnchor::from_header(Network::Mainnet, &h_292, None),
+                "anchor 292",
+            ),
+            CheckpointProof::Pinned,
+        );
+        let stark_cp_291 = Checkpoint::new(
+            cp_291.anchor().clone(),
+            CheckpointProof::StarkV1(ok(StarkV1Proof::new(vec![0xab; 16]), "stark")),
+        );
+
+        let nkc1_291 = cp_291.encode_nkc1();
+        let nkc1_292 = cp_292.encode_nkc1();
+        let nkc1_stark = stark_cp_291.encode_nkc1();
+
+        // (a) decode_checkpoint_json matches exact Checkpoint::to_json() for Pinned and StarkV1.
+        assert_eq!(decode_checkpoint_json(&nkc1_291), Ok(cp_291.to_json()));
+        assert_eq!(
+            decode_checkpoint_json(&nkc1_stark),
+            Ok(stark_cp_291.to_json())
+        );
+
+        // (b) new_with_checkpoint rejects StarkV1 with unsupported_proof_kind.
+        assert_eq!(
+            NocketVane::new_with_checkpoint(1, 1, &nkc1_stark)
+                .err()
+                .map(|e| e.to_json()),
+            Some(String::from("{\"code\":\"unsupported_proof_kind\"}"))
+        );
+
+        // (c) pin_checkpoint rejection restores state cleanly (no poisoning).
+        let mut vane_pin = ok(NocketVane::new(1, 1), "init vane");
+        assert_eq!(vane_pin.checkpoint_json(), None);
+        assert_eq!(
+            vane_pin
+                .pin_checkpoint(nkc1_stark)
+                .err()
+                .map(|e| e.to_json()),
+            Some(String::from("{\"code\":\"invalid_checkpoint\"}"))
+        );
+        assert_eq!(vane_pin.checkpoint_json(), None);
+        assert_eq!(
+            vane_pin.pin_checkpoint(nkc1_291.clone()),
+            Ok(cp_291.to_json())
+        );
+        assert_eq!(vane_pin.checkpoint_json(), Some(cp_291.to_json()));
+        assert_eq!(
+            vane_pin
+                .pin_checkpoint(nkc1_292.clone())
+                .err()
+                .map(|e| e.to_json()),
+            Some(String::from("{\"code\":\"checkpoint_already_pinned\"}"))
+        );
+        assert_eq!(vane_pin.checkpoint_json(), Some(cp_291.to_json()));
+
+        // (d) Pinned #206,291 verifies pack3, rejects pack_v3 with checkpoint_conflict,
+        //     and enforces anti-downgrade / anti-swap on load_nks1_with_checkpoint.
+        let pack_v3 = ok(pack_verified_pages(&[MAINNET_147499_ZKPOW]), "pack v3").bytes;
+        let pack3 = ok(
+            pack_verified_pages(&[
+                MAINNET_206291_AIPOW,
+                MAINNET_206292_ZKPOW,
+                MAINNET_206293_AIPOW,
+            ]),
+            "pack3",
+        )
+        .bytes;
+
+        let mut pinned = ok(
+            NocketVane::new_with_checkpoint(1, 1, &nkc1_291),
+            "new_with_checkpoint",
+        );
+        assert_eq!(
+            pinned.poke_proof_pack(1, pack_v3),
+            "{\"tag\":\"event_rejected\",\"request_id\":1,\"code\":\"checkpoint_conflict\"}"
+        );
+        let ok_res = pinned.poke_proof_pack(2, pack3.clone());
+        assert!(ok_res.starts_with(
+            "{\"tag\":\"verified\",\"request_id\":2,\"first_height\":206291,\"last_height\":206293,"
+        ));
+        let saved_pinned = ok(pinned.save_nks1(), "save pinned");
+        let restored = ok(
+            NocketVane::load_nks1_with_checkpoint(&saved_pinned, &nkc1_291),
+            "load_nks1_with_checkpoint",
+        );
+        assert_eq!(restored.checkpoint_json(), Some(cp_291.to_json()));
+        assert_eq!(restored.verified_header_count(), 3);
+
+        // Wrong expected checkpoint -> checkpoint_mismatch.
+        assert_eq!(
+            NocketVane::load_nks1_with_checkpoint(&saved_pinned, &nkc1_292)
+                .err()
+                .map(|e| e.to_json()),
+            Some(String::from("{\"code\":\"checkpoint_mismatch\"}"))
+        );
+
+        // Unpinned NKS1 -> checkpoint_downgrade.
+        let mut unpinned = ok(NocketVane::new(1, 1), "unpinned");
+        let _ = unpinned.poke_proof_pack(3, pack3);
+        let saved_unpinned = ok(unpinned.save_nks1(), "save unpinned");
+        assert_eq!(
+            NocketVane::load_nks1_with_checkpoint(&saved_unpinned, &nkc1_291)
+                .err()
+                .map(|e| e.to_json()),
+            Some(String::from("{\"code\":\"checkpoint_downgrade\"}"))
         );
     }
 }

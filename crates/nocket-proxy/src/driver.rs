@@ -421,6 +421,18 @@ fn fmt_reducer_error(reason: &ReducerError, f: &mut fmt::Formatter<'_>) -> fmt::
             cached.to_base58(),
             incoming.to_base58()
         ),
+        ReducerError::InvalidCheckpoint(e) => {
+            write!(f, "reducer rejected: invalid checkpoint ({e})")
+        }
+        ReducerError::CheckpointAlreadyPinned { existing, incoming } => write!(
+            f,
+            "reducer rejected: checkpoint already pinned (existing={}, incoming={})",
+            existing.to_hex(),
+            incoming.to_hex()
+        ),
+        ReducerError::CheckpointConflict(e) => {
+            write!(f, "reducer rejected: checkpoint conflict ({e})")
+        }
     }
 }
 

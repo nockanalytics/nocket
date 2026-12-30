@@ -20,11 +20,14 @@ import {
 } from "./filters.js";
 import { openFilterCacheStore, openNks1Store } from "./opfs.js";
 import {
+  moldCheckpointJson,
   moldKernelLimits,
   moldPackPlan,
   moldPokeOutcome,
   moldVerifiedTipJson,
+  moldWasmCodeError,
   PackMoldError,
+  parseCheckpointBytes,
   parseMirrorOrigin,
   parsePollConfig,
   runFetchHead,
@@ -45,6 +48,7 @@ let pollConfig = null;
 let pollTimer = null;
 let shuttingDown = false;
 let activeVerifyRun = null;
+let pinnedCheckpointBytes = null;
 
 // Opt-in private filter scanner state (initialized strictly when `msg.filters` is passed to `start`).
 let filterConfig = null;
@@ -146,9 +150,23 @@ function freeKernel() {
   }
 }
 
+function peekCheckpoint() {
+  if (kernel === null || limits === null) {
+    return null;
+  }
+  return moldCheckpointJson(kernel.checkpointJson(), limits);
+}
+
 function freshKernel() {
   freeKernel();
-  kernel = new NocketWasm(limits.defaultRequiredK, limits.defaultUpstreamCount);
+  kernel =
+    pinnedCheckpointBytes !== null
+      ? NocketWasm.newWithCheckpoint(
+          limits.defaultRequiredK,
+          limits.defaultUpstreamCount,
+          pinnedCheckpointBytes
+        )
+      : new NocketWasm(limits.defaultRequiredK, limits.defaultUpstreamCount);
 }
 
 async function ensureWasmInitialized() {
@@ -440,6 +458,12 @@ function verifyHelpersWithPool(
 }
 
 function commitTipEntry(tipPack, tipEntry, requestId, firstHeight, useCandidateKernel) {
+  if (pinnedCheckpointBytes !== null) {
+    throw new PackMoldError(
+      "invalid_checkpoint",
+      "commitTipEntry is forbidden when a checkpoint is pinned"
+    );
+  }
   if (!useCandidateKernel) {
     const rawOutcome = kernel.pokeProofPack(requestId, tipPack);
     const outcome = moldPokeOutcome(rawOutcome, limits);
@@ -538,6 +562,58 @@ async function verifyPackWithPlan(requestId, bytes, run) {
     const verifyFrom = planManifest.verifyFromIndex;
     const verifyTotal = entryCount - verifyFrom;
     const tipIdx = entryCount - 1;
+
+    if (pinnedCheckpointBytes !== null) {
+      const activeCheckpoint = peekCheckpoint();
+      const firstIncludedIdx =
+        activeCheckpoint !== null
+          ? planManifest.entries.findIndex((entry) => entry.height >= activeCheckpoint.height)
+          : 0;
+      if (firstIncludedIdx < 0) {
+        return Object.freeze({
+          tag: "event_rejected",
+          requestId,
+          error: Object.freeze({
+            kind: "kernel_event_rejected",
+            code: "checkpoint_conflict",
+            isTamper: limits.tamperReducerErrorCodes.has("checkpoint_conflict"),
+          }),
+        });
+      }
+      const displayEntries =
+        firstIncludedIdx > 0 ? planManifest.entries.slice(firstIncludedIdx) : planManifest.entries;
+      const displayVerifyFrom = Math.max(0, verifyFrom - firstIncludedIdx);
+      const states = displayEntries.map((_, i) => (i < displayVerifyFrom ? "verified" : "proving"));
+      await dispatch({
+        type: "verify_progress",
+        requestId,
+        completed: 0,
+        total: verifyTotal,
+        blocks: buildBlockSnapshot(displayEntries, states),
+      });
+      if (run.aborted || shuttingDown) {
+        return null;
+      }
+      const packBytes = verifyFrom > 0 ? plan.unverifiedSuffixPack() : bytes;
+      const outcome = moldPokeOutcome(kernel.pokeProofPack(requestId, packBytes), limits);
+      if (outcome.tag !== "verified") {
+        for (let i = displayVerifyFrom; i < displayEntries.length; i += 1) {
+          states[i] = "rejected";
+        }
+        await dispatch({
+          type: "verify_progress",
+          requestId,
+          completed: 0,
+          total: verifyTotal,
+          blocks: buildBlockSnapshot(displayEntries, states),
+        });
+        return outcome;
+      }
+      return verifyFrom > 0
+        ? Object.freeze({ ...outcome, firstHeight: planManifest.firstHeight })
+        : outcome;
+    }
+
     const states = planManifest.entries.map((_, i) => (i < verifyFrom ? "verified" : "queued"));
     const emitProgress = (completed, total, blocks) => {
       dispatch({ type: "verify_progress", requestId, completed, total, blocks }).catch(() => {
@@ -673,7 +749,16 @@ async function interpretCard(card) {
     }
     case "save_nks1": {
       if (kernel !== null && store !== null) {
-        const saved = kernel.saveNks1();
+        let saved;
+        try {
+          saved = kernel.saveNks1();
+        } catch (err) {
+          const molded = moldWasmCodeError(err, limits, "opfs_too_large");
+          if (molded.code === limits.anchorTooLargeSaveCode) {
+            return;
+          }
+          throw err;
+        }
         await store.save(saved);
       }
       return;
@@ -905,35 +990,51 @@ async function handleFilterWatchlistCommand(msg) {
   }
 }
 
+function postBootError(mirrorOrigin, error) {
+  pinnedCheckpointBytes = null;
+  syncState = null;
+  postWorkerStatus(
+    Object.freeze({
+      state: "error",
+      storage: "memory",
+      mirrorOrigin,
+      checkpoint: null,
+      tip: null,
+      progress: null,
+      blocks: null,
+      lastVerifyMs: null,
+      lastCheckedAtMs: Date.now(),
+      restoredFromOpfs: false,
+      error,
+    })
+  );
+}
+
 async function handleStart(msg) {
   let mirrorOrigin;
   let poll;
+  let rawCheckpoint = null;
   const hasFilters = msg.filters !== undefined && msg.filters !== null;
+  const hasCheckpoint = msg.checkpoint !== undefined && msg.checkpoint !== null;
   try {
     mirrorOrigin = parseMirrorOrigin(msg.mirrorOrigin);
     poll = parsePollConfig(msg.poll);
+    if (hasCheckpoint) {
+      rawCheckpoint = parseCheckpointBytes(msg.checkpoint);
+    }
     if (hasFilters) {
       parseFilterConfig(msg.filters, mirrorOrigin, null);
     }
   } catch (err) {
-    postWorkerStatus(
-      Object.freeze({
-        state: "error",
-        storage: "memory",
-        mirrorOrigin: typeof msg.mirrorOrigin === "string" ? msg.mirrorOrigin : "",
-        tip: null,
-        progress: null,
-        blocks: null,
-        lastVerifyMs: null,
-        lastCheckedAtMs: Date.now(),
-        restoredFromOpfs: false,
-        error: toVaneError(err, "invalid_mirror_origin"),
-      })
+    postBootError(
+      typeof msg.mirrorOrigin === "string" ? msg.mirrorOrigin : "",
+      toVaneError(err, hasCheckpoint ? "invalid_checkpoint" : "invalid_mirror_origin")
     );
     return;
   }
 
   pollConfig = poll;
+  pinnedCheckpointBytes = rawCheckpoint;
   syncState = initSyncState(mirrorOrigin);
   filterConfig = null;
   filterStore = null;
@@ -951,18 +1052,27 @@ async function handleStart(msg) {
   try {
     await ensureWasmInitialized();
   } catch (err) {
-    postWorkerStatus(
-      Object.freeze({
-        ...peekWorkerStatus(syncState),
-        state: "error",
-        lastCheckedAtMs: Date.now(),
-        error: toVaneError(err, "wasm_init_failed"),
-      })
-    );
+    postBootError(mirrorOrigin, toVaneError(err, "wasm_init_failed"));
     return;
   }
 
-  store = await openNks1Store(limits);
+  let checkpointIdForStore = null;
+  if (pinnedCheckpointBytes !== null) {
+    try {
+      freshKernel();
+      const probed = peekCheckpoint();
+      if (probed === null) {
+        throw new PackMoldError("invalid_checkpoint", "pinned kernel returned null checkpoint");
+      }
+      checkpointIdForStore = probed.checkpointId;
+    } catch (err) {
+      freeKernel();
+      postBootError(mirrorOrigin, moldWasmCodeError(err, limits, "invalid_checkpoint"));
+      return;
+    }
+  }
+
+  store = await openNks1Store(limits, undefined, checkpointIdForStore);
 
   // Restore opaque NKS1 bytes via cryptographic re-verification inside `nocket-wasm` (`TC-09`).
   let restoredTip = null;
@@ -971,14 +1081,24 @@ async function handleStart(msg) {
     const savedBytes = await store.load();
     if (savedBytes !== null) {
       freeKernel();
-      kernel = NocketWasm.loadNks1(savedBytes);
+      if (pinnedCheckpointBytes !== null) {
+        kernel = NocketWasm.loadNks1WithCheckpoint(savedBytes, pinnedCheckpointBytes);
+      } else {
+        kernel = NocketWasm.loadNks1(savedBytes);
+        if (kernel.checkpointJson() !== undefined && kernel.checkpointJson() !== null) {
+          throw new PackMoldError(
+            "invalid_checkpoint",
+            "unpinned store unexpectedly contained a checkpoint-pinned NKS1 state"
+          );
+        }
+      }
       restoredTip = moldVerifiedTipJson(kernel.verifiedTipJson(), limits);
       restoredFromOpfs = restoredTip !== null;
-    } else {
+    } else if (kernel === null) {
       freshKernel();
     }
   } catch {
-    // Corrupt, oversized, or tampered OPFS blob -> clear and start fresh (never accept unverified state).
+    // Corrupt, oversized, downgraded, or tampered OPFS blob -> clear and start fresh.
     try {
       await store.clear();
     } catch {
@@ -986,6 +1106,8 @@ async function handleStart(msg) {
     }
     freshKernel();
   }
+
+  const activeCheckpoint = peekCheckpoint();
 
   // Opt-in private filter scanner initialization (single deterministic watchlist boot path).
   let filterBootError = null;
@@ -1018,6 +1140,7 @@ async function handleStart(msg) {
 
   await dispatch({
     type: "boot_loaded",
+    checkpoint: activeCheckpoint,
     tip: restoredTip,
     restoredFromOpfs,
     storage: store.mode,
@@ -1102,6 +1225,7 @@ self.addEventListener("message", (event) => {
         abortActiveFilterScan();
         freeScanner();
         freeKernel();
+        pinnedCheckpointBytes = null;
         self.close();
         break;
       default:

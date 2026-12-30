@@ -5,6 +5,12 @@
 export const HEAD_MANIFEST_PATH = "packs/v1/head.json";
 export const MAX_HEAD_JSON_BYTES = 16_384;
 export const MANIFEST_NETWORK = "mainnet";
+export const NKC1_MAGIC_BYTES = new Uint8Array([0x4e, 0x4b, 0x43, 0x31]);
+export const MAX_CHECKPOINT_ANCHOR_BYTES = 256;
+export const MAX_CHECKPOINT_BYTES = 524_553;
+export const CHECKPOINT_PROOF_HEADER_BYTES = 5;
+export const NKC1_PREFIX_KEY_BYTES =
+  NKC1_MAGIC_BYTES.length + MAX_CHECKPOINT_ANCHOR_BYTES + CHECKPOINT_PROOF_HEADER_BYTES;
 
 const MIN_POLL_INTERVAL_MS = 5_000;
 const MAX_POLL_INTERVAL_MS = 300_000;
@@ -61,7 +67,31 @@ const KERNEL_LIMIT_KEYS = new Set([
   "rpc_path_get_block_details",
   "rpc_path_get_transaction_details",
   "scanner_error_codes",
+  "nkc1_magic",
+  "max_checkpoint_anchor_bytes",
+  "max_checkpoint_bytes",
+  "checkpoint_error_codes",
+  "save_error_codes",
+  "anchor_too_large_save_code",
+  "tamper_reducer_error_codes",
 ]);
+const CHECKPOINT_KEYS = new Set([
+  "schema_version",
+  "network",
+  "checkpoint_id",
+  "height",
+  "block_id",
+  "parent",
+  "timestamp",
+  "epoch_counter",
+  "target_hex",
+  "accumulated_work_hex",
+  "filter_anchor",
+  "proof",
+]);
+const CHECKPOINT_FILTER_ANCHOR_KEYS = new Set(["first_height", "filter_header"]);
+const CHECKPOINT_PROOF_PINNED_KEYS = new Set(["tag"]);
+const CHECKPOINT_PROOF_STARK_KEYS = new Set(["tag", "byte_len", "digest"]);
 const VERIFIED_TIP_KEYS = new Set([
   "height",
   "block_id",
@@ -321,6 +351,54 @@ export function moldKernelLimits(rawJson) {
     );
   }
   const scannerErrorCodes = parseCodeSet(parsed.scanner_error_codes, "scanner_error_codes");
+  const nkc1MagicBytes = parseAsciiMagic4(parsed.nkc1_magic, "nkc1_magic");
+  for (let i = 0; i < NKC1_MAGIC_BYTES.length; i += 1) {
+    if (nkc1MagicBytes[i] !== NKC1_MAGIC_BYTES[i]) {
+      throw new PackMoldError("invalid_wasm_json", "nkc1_magic mismatch");
+    }
+  }
+  const maxCheckpointAnchorBytes = parsePositiveSafeInt(
+    parsed.max_checkpoint_anchor_bytes,
+    "invalid_wasm_json",
+    "max_checkpoint_anchor_bytes"
+  );
+  if (maxCheckpointAnchorBytes !== MAX_CHECKPOINT_ANCHOR_BYTES) {
+    throw new PackMoldError("invalid_wasm_json", "max_checkpoint_anchor_bytes mismatch");
+  }
+  const maxCheckpointBytes = parsePositiveSafeInt(
+    parsed.max_checkpoint_bytes,
+    "invalid_wasm_json",
+    "max_checkpoint_bytes"
+  );
+  if (maxCheckpointBytes !== MAX_CHECKPOINT_BYTES) {
+    throw new PackMoldError("invalid_wasm_json", "max_checkpoint_bytes mismatch");
+  }
+  const checkpointErrorCodes = parseCodeSet(
+    parsed.checkpoint_error_codes,
+    "checkpoint_error_codes"
+  );
+  const saveErrorCodes = parseCodeSet(parsed.save_error_codes, "save_error_codes");
+  if (
+    typeof parsed.anchor_too_large_save_code !== "string" ||
+    !saveErrorCodes.has(parsed.anchor_too_large_save_code)
+  ) {
+    throw new PackMoldError(
+      "invalid_wasm_json",
+      "anchor_too_large_save_code must belong to save_error_codes"
+    );
+  }
+  const tamperReducerErrorCodes = parseCodeSet(
+    parsed.tamper_reducer_error_codes,
+    "tamper_reducer_error_codes"
+  );
+  for (const code of tamperReducerErrorCodes) {
+    if (!reducerErrorCodes.has(code)) {
+      throw new PackMoldError(
+        "invalid_wasm_json",
+        `tamper_reducer_error_codes contains unknown reducer code: ${code}`
+      );
+    }
+  }
 
   return Object.freeze({
     maxProofPackBytes,
@@ -349,7 +427,236 @@ export function moldKernelLimits(rawJson) {
     rpcPathGetBlockDetails: parsed.rpc_path_get_block_details,
     rpcPathGetTransactionDetails: parsed.rpc_path_get_transaction_details,
     scannerErrorCodes,
+    nkc1Magic: parsed.nkc1_magic,
+    nkc1MagicBytes,
+    maxCheckpointAnchorBytes,
+    maxCheckpointBytes,
+    checkpointErrorCodes,
+    saveErrorCodes,
+    anchorTooLargeSaveCode: parsed.anchor_too_large_save_code,
+    tamperReducerErrorCodes,
   });
+}
+
+/**
+ * Unconditional pre-WASM mold for caller-supplied `NKC1` checkpoint bytes.
+ * Returns a defensive copy guaranteed to carry the 4-byte `NKC1` magic and fit within
+ * `MAX_CHECKPOINT_BYTES`.
+ */
+export function parseCheckpointBytes(raw) {
+  if (!(raw instanceof Uint8Array)) {
+    throw new PackMoldError("invalid_checkpoint", "checkpoint must be a Uint8Array");
+  }
+  if (raw.byteLength < NKC1_MAGIC_BYTES.length || raw.byteLength > MAX_CHECKPOINT_BYTES) {
+    throw new PackMoldError(
+      "invalid_checkpoint",
+      `checkpoint byte length ${raw.byteLength} out of range [${NKC1_MAGIC_BYTES.length}, ${MAX_CHECKPOINT_BYTES}]`
+    );
+  }
+  for (let i = 0; i < NKC1_MAGIC_BYTES.length; i += 1) {
+    if (raw[i] !== NKC1_MAGIC_BYTES[i]) {
+      throw new PackMoldError("invalid_checkpoint", "checkpoint does not start with NKC1 magic");
+    }
+  }
+  return new Uint8Array(raw);
+}
+
+/**
+ * Total mold over canonical JSON emitted by `decodeCheckpointJson` / `NocketWasm.checkpointJson`.
+ */
+export function moldCheckpointJson(rawJson, limits) {
+  if (rawJson === undefined || rawJson === null) {
+    return null;
+  }
+  if (typeof rawJson !== "string") {
+    throw new PackMoldError("invalid_wasm_json", "checkpointJson must be string or undefined");
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    throw new PackMoldError("invalid_wasm_json", "checkpointJson is invalid JSON");
+  }
+  assertExactOwnKeys(parsed, CHECKPOINT_KEYS, "invalid_wasm_json", "checkpoint");
+  if (parsed.schema_version !== 1) {
+    throw new PackMoldError("invalid_wasm_json", "checkpoint.schema_version must be 1");
+  }
+  if (parsed.network !== MANIFEST_NETWORK) {
+    throw new PackMoldError("invalid_wasm_json", "checkpoint.network is invalid");
+  }
+  if (typeof parsed.checkpoint_id !== "string" || !HEX_64_RE.test(parsed.checkpoint_id)) {
+    throw new PackMoldError("invalid_wasm_json", "checkpoint.checkpoint_id must be 64 lowercase hex");
+  }
+  const height = parseCanonicalU64String(parsed.height, "invalid_wasm_json", "checkpoint.height");
+  const blockId = parseBase58Digest(
+    parsed.block_id,
+    limits.maxBase58Len,
+    "invalid_wasm_json",
+    "checkpoint.block_id"
+  );
+  const parent = parseBase58Digest(
+    parsed.parent,
+    limits.maxBase58Len,
+    "invalid_wasm_json",
+    "checkpoint.parent"
+  );
+  if (blockId === parent) {
+    throw new PackMoldError("invalid_wasm_json", "checkpoint.block_id must not equal parent");
+  }
+  const timestamp = parseCanonicalU64String(
+    parsed.timestamp,
+    "invalid_wasm_json",
+    "checkpoint.timestamp"
+  );
+  const epochCounter = parseCanonicalU64String(
+    parsed.epoch_counter,
+    "invalid_wasm_json",
+    "checkpoint.epoch_counter"
+  );
+  if (
+    typeof parsed.target_hex !== "string" ||
+    !HEX_WORK_RE.test(parsed.target_hex) ||
+    parsed.target_hex === "0x0"
+  ) {
+    throw new PackMoldError("invalid_wasm_json", "checkpoint.target_hex must be non-zero canonical hex");
+  }
+  if (
+    typeof parsed.accumulated_work_hex !== "string" ||
+    !HEX_WORK_RE.test(parsed.accumulated_work_hex) ||
+    parsed.accumulated_work_hex === "0x0"
+  ) {
+    throw new PackMoldError(
+      "invalid_wasm_json",
+      "checkpoint.accumulated_work_hex must be non-zero canonical hex"
+    );
+  }
+
+  let filterAnchor = null;
+  if (parsed.filter_anchor !== null) {
+    assertExactOwnKeys(
+      parsed.filter_anchor,
+      CHECKPOINT_FILTER_ANCHOR_KEYS,
+      "invalid_wasm_json",
+      "checkpoint.filter_anchor"
+    );
+    const firstHeight = parseCanonicalU64String(
+      parsed.filter_anchor.first_height,
+      "invalid_wasm_json",
+      "checkpoint.filter_anchor.first_height"
+    );
+    if (firstHeight > height) {
+      throw new PackMoldError(
+        "invalid_wasm_json",
+        "checkpoint.filter_anchor.first_height exceeds checkpoint.height"
+      );
+    }
+    if (firstHeight % BigInt(limits.filterEpochSize) !== 0n) {
+      throw new PackMoldError(
+        "invalid_wasm_json",
+        "checkpoint.filter_anchor.first_height must be aligned to filterEpochSize"
+      );
+    }
+    if (
+      typeof parsed.filter_anchor.filter_header !== "string" ||
+      !HEX_64_RE.test(parsed.filter_anchor.filter_header) ||
+      parsed.filter_anchor.filter_header === limits.filterGenesisPrevHex
+    ) {
+      throw new PackMoldError(
+        "invalid_wasm_json",
+        "checkpoint.filter_anchor.filter_header must be non-zero 64 lowercase hex"
+      );
+    }
+    filterAnchor = Object.freeze({
+      firstHeight,
+      filterHeader: parsed.filter_anchor.filter_header,
+    });
+  }
+
+  if (!isPlainObject(parsed.proof) || typeof parsed.proof.tag !== "string") {
+    throw new PackMoldError("invalid_wasm_json", "checkpoint.proof must be a tagged object");
+  }
+  let proof;
+  if (parsed.proof.tag === "pinned") {
+    assertExactOwnKeys(
+      parsed.proof,
+      CHECKPOINT_PROOF_PINNED_KEYS,
+      "invalid_wasm_json",
+      "checkpoint.proof"
+    );
+    proof = Object.freeze({ tag: "pinned" });
+  } else if (parsed.proof.tag === "stark_v1") {
+    assertExactOwnKeys(
+      parsed.proof,
+      CHECKPOINT_PROOF_STARK_KEYS,
+      "invalid_wasm_json",
+      "checkpoint.proof"
+    );
+    const byteLen = parsePositiveSafeInt(
+      parsed.proof.byte_len,
+      "invalid_wasm_json",
+      "checkpoint.proof.byte_len"
+    );
+    if (byteLen > limits.maxCheckpointBytes - NKC1_PREFIX_KEY_BYTES) {
+      throw new PackMoldError("invalid_wasm_json", "checkpoint.proof.byte_len exceeds ceiling");
+    }
+    if (typeof parsed.proof.digest !== "string" || !HEX_64_RE.test(parsed.proof.digest)) {
+      throw new PackMoldError("invalid_wasm_json", "checkpoint.proof.digest must be 64 lowercase hex");
+    }
+    proof = Object.freeze({
+      tag: "stark_v1",
+      byteLen,
+      digest: parsed.proof.digest,
+    });
+  } else {
+    throw new PackMoldError("invalid_wasm_json", `unknown checkpoint proof tag: ${parsed.proof.tag}`);
+  }
+
+  return Object.freeze({
+    schemaVersion: 1,
+    network: parsed.network,
+    checkpointId: parsed.checkpoint_id,
+    height,
+    blockId,
+    parent,
+    timestamp,
+    epochCounter,
+    targetHex: parsed.target_hex,
+    accumulatedWorkHex: parsed.accumulated_work_hex,
+    filterAnchor,
+    proof,
+  });
+}
+
+/**
+ * Mold a WASM JSON `{"code":"..."}` throw string into the closed error union against exported
+ * checkpoint / save / reducer catalogs.
+ */
+export function moldWasmCodeError(err, limits, fallbackCode = "invalid_checkpoint") {
+  if (err instanceof PackMoldError) {
+    return toVaneError(err, fallbackCode);
+  }
+  if (typeof err === "string") {
+    try {
+      const parsed = JSON.parse(err);
+      if (isPlainObject(parsed) && typeof parsed.code === "string" && parsed.code.length > 0) {
+        const keys = Object.keys(parsed);
+        if (keys.length === 1) {
+          if (
+            limits &&
+            (limits.checkpointErrorCodes.has(parsed.code) ||
+              limits.saveErrorCodes.has(parsed.code) ||
+              limits.reducerErrorCodes.has(parsed.code))
+          ) {
+            return Object.freeze({ kind: "vane", code: parsed.code, detail: parsed.code });
+          }
+          return Object.freeze({ kind: "unrecognized_kernel_code", rawCode: parsed.code });
+        }
+      }
+    } catch {
+      // Fall through to generic vane error.
+    }
+  }
+  return toVaneError(err, fallbackCode);
 }
 
 /**
@@ -462,7 +769,11 @@ export function moldPokeOutcome(rawJson, limits) {
       throw new PackMoldError("invalid_wasm_json", "event_rejected code must be a non-empty string");
     }
     const error = limits.reducerErrorCodes.has(parsed.code)
-      ? Object.freeze({ kind: "kernel_event_rejected", code: parsed.code })
+      ? Object.freeze({
+          kind: "kernel_event_rejected",
+          code: parsed.code,
+          isTamper: limits.tamperReducerErrorCodes.has(parsed.code),
+        })
       : Object.freeze({ kind: "unrecognized_kernel_code", rawCode: parsed.code });
     return Object.freeze({ tag: "event_rejected", requestId, error });
   }

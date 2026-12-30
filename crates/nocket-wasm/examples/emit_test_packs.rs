@@ -6,6 +6,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use nocket_core::checkpoint::{
+    Checkpoint, CheckpointAnchor, CheckpointProof, FilterAnchor, Network, StarkV1Proof,
+};
 use nocket_core::filter::{
     compute_filter_header_chain, encode_filter_batch, BlockFilter, FilterHeader,
 };
@@ -599,9 +602,66 @@ fn main() {
 
     // Build an exact STARK-failing #206,292 pack (passes NPK1 framing, block_id, target, and jam
     // decode; fails algebraic composition check with `zk_composition_mismatch`).
+    let h291 = ok(
+        nocket_pow::verify_page(MAINNET_206291_AIPOW),
+        "verify 206291",
+    );
     let h292 = ok(
         nocket_pow::verify_page(MAINNET_206292_ZKPOW),
         "verify 206292",
+    );
+    let cp_291 = Checkpoint::new(
+        ok(
+            CheckpointAnchor::from_header(Network::Mainnet, &h291, None),
+            "anchor 206291",
+        ),
+        CheckpointProof::Pinned,
+    );
+    let cp_292_fa = Checkpoint::new(
+        ok(
+            CheckpointAnchor::from_header(
+                Network::Mainnet,
+                &h292,
+                Some(ok(
+                    FilterAnchor::new(204_800, FilterHeader([0x7b; 32])),
+                    "fa 206292",
+                )),
+            ),
+            "anchor 206292",
+        ),
+        CheckpointProof::Pinned,
+    );
+    let cp_291_stark = Checkpoint::new(
+        cp_291.anchor().clone(),
+        CheckpointProof::StarkV1(ok(StarkV1Proof::new(vec![0xab; 16]), "stark 206291")),
+    );
+    ok(
+        fs::write(out_dir.join("checkpoint_206291.nkc1"), cp_291.encode_nkc1()),
+        "write checkpoint_206291.nkc1",
+    );
+    ok(
+        fs::write(
+            out_dir.join("checkpoint_206292_with_fa.nkc1"),
+            cp_292_fa.encode_nkc1(),
+        ),
+        "write checkpoint_206292_with_fa.nkc1",
+    );
+    ok(
+        fs::write(
+            out_dir.join("checkpoint_206291_stark_v1.nkc1"),
+            cp_291_stark.encode_nkc1(),
+        ),
+        "write checkpoint_206291_stark_v1.nkc1",
+    );
+    let cp_meta_json = format!(
+        "{{\n  \"cp_206291_json\": {},\n  \"cp_206292_with_fa_json\": {},\n  \"cp_206291_stark_v1_json\": {}\n}}\n",
+        cp_291.to_json(),
+        cp_292_fa.to_json(),
+        cp_291_stark.to_json(),
+    );
+    ok(
+        fs::write(out_dir.join("checkpoints_meta.json"), cp_meta_json),
+        "write checkpoints_meta.json",
     );
     let mut bad_page_292 = MAINNET_206292_ZKPOW.to_vec();
     bad_page_292[1_000] ^= 0x01;

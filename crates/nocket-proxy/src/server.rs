@@ -185,7 +185,8 @@ pub fn driver_error_to_status(err: DriverError) -> Status {
             | ReducerError::InvalidFilterRange { .. }
             | ReducerError::InvalidRawTxBytes
             | ReducerError::PayloadTooLarge
-            | ReducerError::TooManyPackHeaders => Status::invalid_argument(msg),
+            | ReducerError::TooManyPackHeaders
+            | ReducerError::InvalidCheckpoint(_) => Status::invalid_argument(msg),
             ReducerError::DuplicateRequestId(_)
             | ReducerError::UnknownRequestId(_)
             | ReducerError::UnexpectedEventForRequest(_)
@@ -194,7 +195,9 @@ pub fn driver_error_to_status(err: DriverError) -> Status {
             | ReducerError::RpcKindMismatch { .. }
             | ReducerError::UnverifiedFilterHeight(_)
             | ReducerError::DisconnectedProofPack
-            | ReducerError::HeaderConflictWithVerifiedCache { .. } => Status::internal(msg),
+            | ReducerError::HeaderConflictWithVerifiedCache { .. }
+            | ReducerError::CheckpointAlreadyPinned { .. }
+            | ReducerError::CheckpointConflict(_) => Status::internal(msg),
         },
         DriverError::ProofPackRejected(_)
         | DriverError::TooManyBalancePages { .. }

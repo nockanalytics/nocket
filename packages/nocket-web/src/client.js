@@ -2,9 +2,27 @@
 // `BroadcastChannel` status fanout / command forwarding.
 
 import { isValidWatchInput, parseFilterConfig } from "./filters.js";
-import { parseMirrorOrigin, parsePollConfig, parseSameOriginWorkerUrl } from "./packs.js";
+import {
+  NKC1_PREFIX_KEY_BYTES,
+  parseCheckpointBytes,
+  parseMirrorOrigin,
+  parsePollConfig,
+  parseSameOriginWorkerUrl,
+} from "./packs.js";
 
 const VALID_FOLLOWER_CMDS = new Set(["sync_now", "pause", "resume", "reset", "filter_scan_now"]);
+
+function computeCheckpointKey(bytes) {
+  if (bytes === null) {
+    return null;
+  }
+  const limit = Math.min(NKC1_PREFIX_KEY_BYTES, bytes.byteLength);
+  let hex = "";
+  for (let i = 0; i < limit; i += 1) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return bytes.byteLength > NKC1_PREFIX_KEY_BYTES ? `${hex}:${bytes.byteLength}` : hex;
+}
 
 function initialClientStatus(mirrorOrigin, role) {
   return Object.freeze({
@@ -12,6 +30,7 @@ function initialClientStatus(mirrorOrigin, role) {
     role,
     storage: "memory",
     mirrorOrigin,
+    checkpoint: null,
     tip: null,
     progress: null,
     blocks: null,
@@ -65,12 +84,24 @@ export function createNocketClient(options) {
   const mirrorOrigin = parseMirrorOrigin(options.mirrorOrigin);
   const workerUrl = parseSameOriginWorkerUrl(options.workerUrl, baseHref);
   const poll = parsePollConfig(options.poll);
+  const checkpointBytes =
+    options.checkpoint !== undefined && options.checkpoint !== null
+      ? parseCheckpointBytes(options.checkpoint)
+      : null;
+  const checkpointKey = computeCheckpointKey(checkpointBytes);
   const parsedFilters =
     options.filters !== undefined && options.filters !== null
       ? parseFilterConfig(options.filters, mirrorOrigin, null)
       : null;
   const filterConfigKey = parsedFilters ? parsedFilters.filterConfigKey : null;
-  const defaultLockSuffix = filterConfigKey === null ? mirrorOrigin : `${mirrorOrigin}:${filterConfigKey}`;
+  const lockSuffixParts = [mirrorOrigin];
+  if (checkpointKey !== null) {
+    lockSuffixParts.push(`cp:${checkpointKey}`);
+  }
+  if (filterConfigKey !== null) {
+    lockSuffixParts.push(filterConfigKey);
+  }
+  const defaultLockSuffix = lockSuffixParts.join(":");
   const lockName =
     typeof options.lockName === "string" && options.lockName.length > 0
       ? options.lockName
@@ -137,7 +168,7 @@ export function createNocketClient(options) {
       postToWorker({ type: cmdType });
       return;
     }
-    broadcast({ kind: "cmd", mirrorOrigin, filterConfigKey, cmd: cmdType });
+    broadcast({ kind: "cmd", mirrorOrigin, checkpointKey, filterConfigKey, cmd: cmdType });
   }
 
   function sendFilterCommand(cmdType, payload) {
@@ -148,7 +179,14 @@ export function createNocketClient(options) {
       postToWorker({ type: cmdType, ...payload });
       return;
     }
-    broadcast({ kind: "cmd", mirrorOrigin, filterConfigKey, cmd: cmdType, ...payload });
+    broadcast({
+      kind: "cmd",
+      mirrorOrigin,
+      checkpointKey,
+      filterConfigKey,
+      cmd: cmdType,
+      ...payload,
+    });
   }
 
   function spawnLeaderWorker() {
@@ -168,7 +206,13 @@ export function createNocketClient(options) {
       lastWorkerStatus = msg.status;
       const composed = composeStatus(msg.status, "leader");
       emit(composed);
-      broadcast({ kind: "status", mirrorOrigin, filterConfigKey, snapshot: msg.status });
+      broadcast({
+        kind: "status",
+        mirrorOrigin,
+        checkpointKey,
+        filterConfigKey,
+        snapshot: msg.status,
+      });
     });
     worker.addEventListener("error", (err) => {
       if (destroyed) {
@@ -178,6 +222,7 @@ export function createNocketClient(options) {
         state: "error",
         storage: currentStatus.storage,
         mirrorOrigin,
+        checkpoint: currentStatus.checkpoint,
         tip: currentStatus.tip,
         progress: null,
         blocks: null,
@@ -193,9 +238,18 @@ export function createNocketClient(options) {
       });
       lastWorkerStatus = failedWorkerStatus;
       emit(composeStatus(failedWorkerStatus, "leader"));
-      broadcast({ kind: "status", mirrorOrigin, filterConfigKey, snapshot: failedWorkerStatus });
+      broadcast({
+        kind: "status",
+        mirrorOrigin,
+        checkpointKey,
+        filterConfigKey,
+        snapshot: failedWorkerStatus,
+      });
     });
     const startMsg = { type: "start", mirrorOrigin, poll };
+    if (checkpointBytes !== null) {
+      startMsg.checkpoint = new Uint8Array(checkpointBytes);
+    }
     const workerFilters = serializeFiltersForWorker(parsedFilters);
     if (workerFilters !== undefined) {
       startMsg.filters = workerFilters;
@@ -217,13 +271,20 @@ export function createNocketClient(options) {
         !msg ||
         typeof msg !== "object" ||
         msg.mirrorOrigin !== mirrorOrigin ||
+        msg.checkpointKey !== checkpointKey ||
         msg.filterConfigKey !== filterConfigKey
       ) {
         return;
       }
       if (msg.kind === "hello" && role === "leader") {
         if (lastWorkerStatus !== null) {
-          broadcast({ kind: "status", mirrorOrigin, filterConfigKey, snapshot: lastWorkerStatus });
+          broadcast({
+            kind: "status",
+            mirrorOrigin,
+            checkpointKey,
+            filterConfigKey,
+            snapshot: lastWorkerStatus,
+          });
         }
         return;
       }
@@ -245,7 +306,12 @@ export function createNocketClient(options) {
         return;
       }
       if (msg.kind === "status" && role === "follower") {
-        if (msg.snapshot && typeof msg.snapshot === "object" && msg.snapshot.mirrorOrigin === mirrorOrigin) {
+        if (
+          msg.snapshot &&
+          typeof msg.snapshot === "object" &&
+          msg.snapshot.mirrorOrigin === mirrorOrigin &&
+          (msg.snapshot.checkpoint === null) === (checkpointKey === null)
+        ) {
           emit(composeStatus(msg.snapshot, "follower"));
         }
       }
@@ -270,7 +336,7 @@ export function createNocketClient(options) {
     }
 
     // Request latest snapshot immediately in case another tab is already leader.
-    broadcast({ kind: "hello", mirrorOrigin, filterConfigKey });
+    broadcast({ kind: "hello", mirrorOrigin, checkpointKey, filterConfigKey });
 
     lockAbort = new AbortController();
     navigator.locks
