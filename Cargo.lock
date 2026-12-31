@@ -739,7 +739,7 @@ checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
 
 [[package]]
 name = "nocket-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "nocket-pow",
@@ -749,7 +749,7 @@ dependencies = [
 
 [[package]]
 name = "nocket-pow"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bincode",
  "blake3",
@@ -772,7 +772,7 @@ dependencies = [
 
 [[package]]
 name = "nocket-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "prost",
  "prost-build",
@@ -784,7 +784,7 @@ dependencies = [
 
 [[package]]
 name = "nocket-proxy"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "clap",
@@ -811,7 +811,7 @@ dependencies = [
 
 [[package]]
 name = "nocket-wasm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "nocket-core",
  "nocket-pow",
