@@ -108,3 +108,20 @@ For untrusted `NPK1` packs (`verify_pack_against_checkpoint`):
      - Verifies `filters[idx].block_id() == anchor.block_id()`, computes `at_anchor = compute_filter_header_chain(prev, &filters[..=idx])`, asserts `at_anchor == fa.filter_header()`, and if `idx + 1 < filters.len()` chains forward through the suffix.
 
 **Post-checkpoint filter trust boundary:** Filters at heights `<= anchor.height` are cryptographically authenticated against `fa.filter_header()` via `BLAKE3` second-preimage resistance. Filters at heights `> anchor.height` (the `Extended` case and the `filters[idx + 1..]` suffix of `Included`) only chain forward from `fa.filter_header()` and do **not** prove post-checkpoint block inclusion or prevent filter withholding; callers MUST still cross-check post-checkpoint filters against PoW-verified headers and/or independent mirrors.
+
+---
+
+## 5. `NKS1` Persistence & Anti-Downgrade Rules
+
+When a `KernelState` has a pinned `Checkpoint`, `NKS1` persists the checkpoint inside anchor tag `0x03` (`ANCHOR_TAG_CHECKPOINT`) while keeping the `NKS1` magic header unchanged for backwards compatibility with unpinned saves (`0x00`, `0x01`, `0x02`):
+
+1. `anchor_tag = 0x03`
+2. `nkc1_len` (`u32 LE`, `1..=MAX_CHECKPOINT_BYTES`) + canonical `NKC1` bytes
+3. `inner_anchor_tag` (`0x00` = none, `0x01` = raw tip page, `0x02` = raw `NPK1` pack; nested `0x03` is rejected) + optional inner proof bytes
+4. Exact end of file (trailing bytes are not permitted)
+
+**Re-verification & anti-downgrade guarantees:**
+- Every saved inner page or `NPK1` pack MUST cryptographically bind (`Included` or `Extended`) to the saved checkpoint during `KernelState::on_load`.
+- Callers that require a specific pinned checkpoint MUST restore state with `KernelState::on_load_with_checkpoint(bytes, expected_checkpoint)`, which rejects unpinned saves (`CheckpointDowngrade`) and mismatched checkpoints (`CheckpointMismatch`) before running any STARK verification.
+- **Persistence horizon:** Because `NKS1` re-verifies an unbroken proof chain from the checkpoint to the saved tip inside a single `<= MAX_PROOF_PACK_BYTES` (4 MiB, roughly 30 mainnet blocks) `NPK1` pack, a long-running session that advances past the 4 MiB horizon continues verifying blocks in memory while `on_save()` returns `SaveError::AnchorTooLarge` rather than saving a shorter, stale tip.
+- **Browser storage isolation:** Browser clients scope persisted state per checkpoint (`state-<checkpoint_id>.nks1`) and isolate leader locks and `BroadcastChannel` traffic by checkpoint so pinned and unpinned tabs cannot interfere with one another.

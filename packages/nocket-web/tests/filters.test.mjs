@@ -44,7 +44,12 @@ const SAMPLE_LIMITS = moldKernelLimits(
     default_required_k: 1,
     default_upstream_count: 1,
     verify_error_codes: ["zk_composition_mismatch"],
-    reducer_error_codes: ["disconnected_proof_pack", "payload_too_large"],
+    reducer_error_codes: [
+      "disconnected_proof_pack",
+      "payload_too_large",
+      "header_conflict_with_verified_cache",
+      "checkpoint_conflict",
+    ],
     filter_epoch_size: 2048,
     max_filter_batch_bytes: 4 * 1024 * 1024,
     max_filters_per_batch: 2048,
@@ -65,6 +70,16 @@ const SAMPLE_LIMITS = moldKernelLimits(
       "divergence",
       "unsupported_legacy_pubkey",
       "first_height_changed",
+    ],
+    nkc1_magic: "NKC1",
+    max_checkpoint_anchor_bytes: 256,
+    max_checkpoint_bytes: 524553,
+    checkpoint_error_codes: ["bad_magic", "unsupported_proof_kind"],
+    save_error_codes: ["anchor_too_large", "checkpoint_downgrade", "checkpoint_mismatch"],
+    anchor_too_large_save_code: "anchor_too_large",
+    tamper_reducer_error_codes: [
+      "header_conflict_with_verified_cache",
+      "checkpoint_conflict",
     ],
   })
 );

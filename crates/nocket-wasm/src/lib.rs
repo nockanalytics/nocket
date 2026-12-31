@@ -10,6 +10,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use nocket_core::checkpoint::Checkpoint;
 use nocket_core::Header;
 use wasm_bindgen::prelude::*;
 
@@ -18,7 +19,7 @@ use wasm_bindgen::prelude::*;
 macro_rules! error_code_table {
     (
         $vis:vis $const_name:ident, $fn_vis:vis $fn_name:ident, $ty:ty => {
-            $( $pat:pat => $code:literal, )+
+            $( $pat:pat => $code:expr, )+
         }
     ) => {
         $vis const $const_name: &[&str] = &[ $( $code ),+ ];
@@ -43,14 +44,22 @@ pub use filters::{
     MAX_CONCURRENT_TX_ROUNDS, MAX_GRPC_WEB_RESPONSE_BYTES, MAX_GRPC_WEB_TRAILERS_BYTES,
 };
 pub use vane::{
+    decode_checkpoint_json as vane_decode_checkpoint_json,
     kernel_limits_json as vane_kernel_limits_json, NocketVane, VaneError, VanePackPlan,
 };
 
-/// Export authoritative kernel limits, `NKS1`/`NGF1` magic, default policy, gRPC paths, and
-/// closed error-code catalogs as canonical JSON so browser vanes never maintain shadow copies.
+/// Export authoritative kernel limits, `NKS1`/`NGF1`/`NKC1` magic, default policy, gRPC paths,
+/// and closed error-code catalogs as canonical JSON so browser vanes never maintain shadow copies.
 #[wasm_bindgen(js_name = kernelLimitsJson)]
 pub fn kernel_limits_json() -> String {
     vane::kernel_limits_json()
+}
+
+/// Decode an untrusted `NKC1` checkpoint blob into its canonical JSON audit projection (accepts
+/// reserved `StarkV1` envelopes for read-only inspection).
+#[wasm_bindgen(js_name = decodeCheckpointJson)]
+pub fn decode_checkpoint_json(bytes: &[u8]) -> Result<String, JsValue> {
+    vane::decode_checkpoint_json(bytes).map_err(|err| JsValue::from_str(&err.to_json()))
 }
 
 /// Encode a canonical gRPC-Web framed `GetBlockDetailsRequest { height }`.
@@ -85,6 +94,13 @@ impl NocketPackPlan {
             .entry_pack(index)
             .map_err(|err| JsValue::from_str(&err))
     }
+
+    #[wasm_bindgen(js_name = unverifiedSuffixPack)]
+    pub fn unverified_suffix_pack(&self) -> Result<Vec<u8>, JsValue> {
+        self.inner
+            .unverified_suffix_pack()
+            .map_err(|err| JsValue::from_str(&err))
+    }
 }
 
 /// Stateful browser verifier handle wrapping `nocket_core::reducer::KernelState`.
@@ -97,6 +113,10 @@ impl NocketWasm {
     pub(crate) fn verified_header(&self, height: u64) -> Option<&Header> {
         self.inner.verified_header(height)
     }
+
+    pub(crate) fn checkpoint(&self) -> Option<&Checkpoint> {
+        self.inner.checkpoint()
+    }
 }
 
 #[wasm_bindgen]
@@ -108,11 +128,44 @@ impl NocketWasm {
             .map_err(|err| JsValue::from_str(&err.to_json()))
     }
 
+    #[wasm_bindgen(js_name = newWithCheckpoint)]
+    pub fn new_with_checkpoint(
+        required_k: u16,
+        upstream_count: u16,
+        checkpoint_nkc1: &[u8],
+    ) -> Result<Self, JsValue> {
+        NocketVane::new_with_checkpoint(required_k, upstream_count, checkpoint_nkc1)
+            .map(|inner| Self { inner })
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
     #[wasm_bindgen(js_name = loadNks1)]
     pub fn load_nks1(bytes: &[u8]) -> Result<Self, JsValue> {
         NocketVane::load_nks1(bytes)
             .map(|inner| Self { inner })
             .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = loadNks1WithCheckpoint)]
+    pub fn load_nks1_with_checkpoint(
+        nks1_bytes: &[u8],
+        checkpoint_nkc1: &[u8],
+    ) -> Result<Self, JsValue> {
+        NocketVane::load_nks1_with_checkpoint(nks1_bytes, checkpoint_nkc1)
+            .map(|inner| Self { inner })
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = pinCheckpoint)]
+    pub fn pin_checkpoint(&mut self, checkpoint_nkc1: Vec<u8>) -> Result<String, JsValue> {
+        self.inner
+            .pin_checkpoint(checkpoint_nkc1)
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = checkpointJson)]
+    pub fn checkpoint_json(&self) -> Option<String> {
+        self.inner.checkpoint_json()
     }
 
     #[wasm_bindgen(js_name = saveNks1)]
@@ -210,6 +263,7 @@ impl NocketFilterScanner {
                 expected_end_filter_header_hex,
                 expected_first_height,
                 expected_last_height,
+                verifier.checkpoint(),
                 |h| verifier.verified_header(h),
             )
             .map_err(|err| JsValue::from_str(&err.to_json()))
@@ -242,6 +296,7 @@ impl NocketFilterScanner {
                 tip_height,
                 tip_block_id_b58,
                 tip_filter_header_hex,
+                verifier.checkpoint(),
                 |h| verifier.verified_header(h),
             )
             .map_err(|err| JsValue::from_str(&err.to_json()))

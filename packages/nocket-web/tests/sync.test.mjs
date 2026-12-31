@@ -14,6 +14,7 @@ import test from "node:test";
 
 import { createMemoryNks1Store } from "../src/opfs.js";
 import {
+  moldCheckpointJson,
   moldKernelLimits,
   moldPokeOutcome,
   moldVerifiedTipJson,
@@ -33,7 +34,9 @@ if (!pkgDir || !packsDir) {
 }
 
 const require = createRequire(import.meta.url);
-const { kernelLimitsJson, NocketWasm } = require(path.resolve(pkgDir, "nocket_wasm.js"));
+const { decodeCheckpointJson, kernelLimitsJson, NocketWasm } = require(
+  path.resolve(pkgDir, "nocket_wasm.js")
+);
 
 const LIMITS = moldKernelLimits(kernelLimitsJson());
 const MIRROR = "http://127.0.0.1:18080";
@@ -42,6 +45,13 @@ const PACK_V3 = new Uint8Array(readFileSync(path.resolve(packsDir, "pack_v3.npk1
 const PACK_291 = new Uint8Array(readFileSync(path.resolve(packsDir, "pack_291.npk1")));
 const PACK_292 = new Uint8Array(readFileSync(path.resolve(packsDir, "pack_292.npk1")));
 const PACK_3 = new Uint8Array(readFileSync(path.resolve(packsDir, "pack3.npk1")));
+const CP_291_NKC1 = new Uint8Array(readFileSync(path.resolve(packsDir, "checkpoint_206291.nkc1")));
+const CP_292_FA_NKC1 = new Uint8Array(
+  readFileSync(path.resolve(packsDir, "checkpoint_206292_with_fa.nkc1"))
+);
+const CP_291_STARK_NKC1 = new Uint8Array(
+  readFileSync(path.resolve(packsDir, "checkpoint_206291_stark_v1.nkc1"))
+);
 
 const FIXTURE_IDS = JSON.parse(readFileSync(path.resolve(packsDir, "fixture_ids.json"), "utf8"));
 const ID_147499 = FIXTURE_IDS["147499"];
@@ -87,7 +97,7 @@ async function buildManifest({
 /**
  * Production-shaped sync harness driving `sync.js` + real `NocketWasm` + real `runFetchPack`.
  */
-function createHarness({ fetchImpl, initialSavedBytes = null }) {
+function createHarness({ fetchImpl, initialSavedBytes = null, checkpointBytes = null }) {
   const store = createMemoryNks1Store(LIMITS);
   let kernel = null;
   let syncState = initSyncState(MIRROR);
@@ -95,6 +105,16 @@ function createHarness({ fetchImpl, initialSavedBytes = null }) {
   let pokeCount = 0;
   let saveCount = 0;
   let clearCount = 0;
+
+  function makeFreshKernel() {
+    return checkpointBytes !== null
+      ? NocketWasm.newWithCheckpoint(
+          LIMITS.defaultRequiredK,
+          LIMITS.defaultUpstreamCount,
+          checkpointBytes
+        )
+      : new NocketWasm(LIMITS.defaultRequiredK, LIMITS.defaultUpstreamCount);
+  }
 
   async function boot() {
     if (initialSavedBytes !== null) {
@@ -105,18 +125,22 @@ function createHarness({ fetchImpl, initialSavedBytes = null }) {
     try {
       const saved = await store.load();
       if (saved !== null) {
-        kernel = NocketWasm.loadNks1(saved);
+        kernel =
+          checkpointBytes !== null
+            ? NocketWasm.loadNks1WithCheckpoint(saved, checkpointBytes)
+            : NocketWasm.loadNks1(saved);
         tip = moldVerifiedTipJson(kernel.verifiedTipJson(), LIMITS);
         restoredFromOpfs = tip !== null;
       } else {
-        kernel = new NocketWasm(LIMITS.defaultRequiredK, LIMITS.defaultUpstreamCount);
+        kernel = makeFreshKernel();
       }
     } catch {
       clearCount += 1;
       await store.clear();
-      kernel = new NocketWasm(LIMITS.defaultRequiredK, LIMITS.defaultUpstreamCount);
+      kernel = makeFreshKernel();
     }
-    await step({ type: "boot_loaded", tip, restoredFromOpfs, storage: store.mode });
+    const checkpoint = moldCheckpointJson(kernel.checkpointJson(), LIMITS);
+    await step({ type: "boot_loaded", checkpoint, tip, restoredFromOpfs, storage: store.mode });
   }
 
   async function step(event) {
@@ -133,8 +157,35 @@ function createHarness({ fetchImpl, initialSavedBytes = null }) {
         }
       } else if (card.type === "poke_pack") {
         pokeCount += 1;
-        const raw = kernel.pokeProofPack(card.requestId, card.bytes);
-        const outcome = moldPokeOutcome(raw, LIMITS);
+        let outcome;
+        if (checkpointBytes !== null) {
+          let plan;
+          try {
+            plan = kernel.planPack(card.requestId, card.bytes);
+          } catch (err) {
+            outcome = moldPokeOutcome(err, LIMITS);
+          }
+          if (plan) {
+            try {
+              const planManifest = JSON.parse(plan.manifestJson());
+              const verifyFrom = planManifest.verify_from_index;
+              const packBytes = verifyFrom > 0 ? plan.unverifiedSuffixPack() : card.bytes;
+              const rawOutcome = moldPokeOutcome(
+                kernel.pokeProofPack(card.requestId, packBytes),
+                LIMITS
+              );
+              outcome =
+                rawOutcome.tag === "verified" && verifyFrom > 0
+                  ? Object.freeze({ ...rawOutcome, firstHeight: BigInt(planManifest.first_height) })
+                  : rawOutcome;
+            } finally {
+              plan.free();
+            }
+          }
+        } else {
+          const raw = kernel.pokeProofPack(card.requestId, card.bytes);
+          outcome = moldPokeOutcome(raw, LIMITS);
+        }
         await step({ type: "poke_completed", outcome, verifyMs: 1, nowMs: 1000 });
       } else if (card.type === "save_nks1") {
         saveCount += 1;
@@ -150,7 +201,7 @@ function createHarness({ fetchImpl, initialSavedBytes = null }) {
         if (kernel !== null) {
           kernel.free();
         }
-        kernel = new NocketWasm(LIMITS.defaultRequiredK, LIMITS.defaultUpstreamCount);
+        kernel = makeFreshKernel();
       }
     }
   }
@@ -325,7 +376,7 @@ test("event_rejected taxonomy distinguishes disconnected_proof_pack/payload_too_
     assert.deepEqual(discOutcome, {
       tag: "event_rejected",
       requestId: 41,
-      error: { kind: "kernel_event_rejected", code: "disconnected_proof_pack" },
+      error: { kind: "kernel_event_rejected", code: "disconnected_proof_pack", isTamper: false },
     });
     const afterDisc = reduce(pendingReq, {
       type: "poke_completed",
@@ -337,6 +388,7 @@ test("event_rejected taxonomy distinguishes disconnected_proof_pack/payload_too_
     assert.deepEqual(afterDisc.state.error, {
       kind: "kernel_event_rejected",
       code: "disconnected_proof_pack",
+      isTamper: false,
     });
     assert.deepEqual(afterDisc.state.tip, tip292);
     assert.equal(
@@ -352,7 +404,11 @@ test("event_rejected taxonomy distinguishes disconnected_proof_pack/payload_too_
     };
     const hugeRaw = h.getKernel().pokeProofPack(42, new Uint8Array(LIMITS.maxProofPackBytes + 1));
     const hugeOutcome = moldPokeOutcome(hugeRaw, LIMITS);
-    assert.deepEqual(hugeOutcome.error, { kind: "kernel_event_rejected", code: "payload_too_large" });
+    assert.deepEqual(hugeOutcome.error, {
+      kind: "kernel_event_rejected",
+      code: "payload_too_large",
+      isTamper: false,
+    });
     const afterHuge = reduce(pendingHuge, {
       type: "poke_completed",
       outcome: hugeOutcome,
@@ -363,6 +419,7 @@ test("event_rejected taxonomy distinguishes disconnected_proof_pack/payload_too_
     assert.deepEqual(afterHuge.state.error, {
       kind: "kernel_event_rejected",
       code: "payload_too_large",
+      isTamper: false,
     });
     assert.deepEqual(afterHuge.state.tip, tip292);
 
@@ -395,6 +452,7 @@ test("event_rejected taxonomy distinguishes disconnected_proof_pack/payload_too_
     assert.deepEqual(afterConflict.state.error, {
       kind: "kernel_event_rejected",
       code: "header_conflict_with_verified_cache",
+      isTamper: true,
     });
     assert.deepEqual(afterConflict.state.tip, tip292);
     assert.ok(afterConflict.cards.some((c) => c.type === "stop_polling"));
@@ -621,4 +679,213 @@ test("verify_progress emits bounded progress for matching requestId, ignores sta
   const pausedAfterVerify = reduce(verifiedTailState, { type: "pause" });
   assert.equal(pausedAfterVerify.state.blocks.length, 3);
   assert.ok(pausedAfterVerify.state.blocks.every((b) => b.state === "verified"));
+});
+
+test("T5 checkpoint production JSON molding, cold inclusion/extension, catch-up, conflict tamper, reload, downgrade self-heal, and reset", async () => {
+  // 1. Feed REAL production JSON from decodeCheckpointJson into moldCheckpointJson.
+  const cp291 = moldCheckpointJson(decodeCheckpointJson(CP_291_NKC1), LIMITS);
+  const cp292Fa = moldCheckpointJson(decodeCheckpointJson(CP_292_FA_NKC1), LIMITS);
+  const cp291Stark = moldCheckpointJson(decodeCheckpointJson(CP_291_STARK_NKC1), LIMITS);
+  assert.equal(cp291.height, 206291n);
+  assert.equal(cp291.blockId, ID_206291);
+  assert.equal(cp291.filterAnchor, null);
+  assert.equal(cp291.proof.tag, "pinned");
+  assert.equal(cp292Fa.height, 206292n);
+  assert.equal(cp292Fa.filterAnchor.firstHeight, 204800n);
+  assert.equal(cp291Stark.proof.tag, "stark_v1");
+  assert.equal(cp291Stark.checkpointId, cp291.checkpointId);
+
+  const m147499 = await buildManifest({
+    firstHeight: 147499,
+    lastHeight: 147499,
+    aipowCount: 0,
+    zkpowCount: 1,
+    tipBlockId: ID_147499,
+    tailBytes: PACK_V3,
+    latestBytes: PACK_V3,
+  });
+  const m291 = await buildManifest({
+    firstHeight: 206291,
+    lastHeight: 206291,
+    aipowCount: 1,
+    zkpowCount: 0,
+    tipBlockId: ID_206291,
+    tailBytes: PACK_291,
+    latestBytes: PACK_291,
+  });
+  const m292Ext = await buildManifest({
+    firstHeight: 206291,
+    lastHeight: 206292,
+    aipowCount: 1,
+    zkpowCount: 1,
+    tipBlockId: ID_206292,
+    tailBytes: PACK_292,
+    latestBytes: PACK_292,
+  });
+  const mGap293 = await buildManifest({
+    firstHeight: 206293,
+    lastHeight: 206293,
+    aipowCount: 1,
+    zkpowCount: 0,
+    tipBlockId: ID_206293,
+    tailBytes: PACK_3,
+    latestBytes: PACK_3,
+  });
+  const mTail3 = await buildManifest({
+    firstHeight: 206291,
+    lastHeight: 206293,
+    aipowCount: 2,
+    zkpowCount: 1,
+    tipBlockId: ID_206293,
+    tailBytes: PACK_3,
+    latestBytes: PACK_292,
+  });
+  // Conflicting pack served under a manifest claiming #206,291 -> triggers checkpoint_conflict!
+  const mConflict291 = await buildManifest({
+    firstHeight: 206291,
+    lastHeight: 206291,
+    aipowCount: 1,
+    zkpowCount: 0,
+    tipBlockId: ID_206291,
+    tailBytes: PACK_V3,
+    latestBytes: PACK_V3,
+  });
+
+  // 2. Cold start with pinned #206,291: stale_mirror, disconnected_gap, immediate extension via latest_block.
+  const fetchedKinds = [];
+  const hExt = createHarness({
+    checkpointBytes: CP_291_NKC1,
+    fetchImpl: async (url) => {
+      fetchedKinds.push(String(url));
+      return new Response(PACK_292, { status: 200 });
+    },
+  });
+  try {
+    await hExt.boot();
+    assert.equal(hExt.getState().checkpoint.checkpointId, cp291.checkpointId);
+
+    // Mirror behind checkpoint (#147,499 < #206,291) -> stale_mirror with 0 pack fetches.
+    await hExt.step({ type: "sync_requested", nowMs: 100 });
+    await hExt.step({ type: "head_fetched", manifest: m147499, nowMs: 100 });
+    assert.equal(hExt.getState().state, "error");
+    assert.equal(hExt.getState().error.code, "stale_mirror");
+    assert.equal(fetchedKinds.length, 0);
+
+    // Mirror tail starts strictly beyond cp + 1 (#206,293 > #206,292) -> disconnected_gap with 0 fetches.
+    await hExt.step({ type: "sync_requested", nowMs: 200 });
+    await hExt.step({ type: "head_fetched", manifest: mGap293, nowMs: 200 });
+    assert.equal(hExt.getState().state, "error");
+    assert.equal(hExt.getState().error.code, "disconnected_gap");
+    assert.equal(fetchedKinds.length, 0);
+
+    // Mirror lastHeight === cp.height + 1 (#206,292) fetches latest_block (PACK_292) and verifies!
+    await hExt.step({ type: "sync_requested", nowMs: 300 });
+    await hExt.step({ type: "head_fetched", manifest: m292Ext, nowMs: 300 });
+    assert.equal(hExt.getState().state, "verified");
+    assert.equal(hExt.getState().tip.height, 206292n);
+    assert.equal(hExt.getState().checkpoint.checkpointId, cp291.checkpointId);
+    assert.equal(fetchedKinds.length, 1);
+    assert.ok(fetchedKinds[0].includes("packs/v1/blocks/206292-"));
+  } finally {
+    hExt.destroy();
+  }
+
+  // 3. Cold inclusion (#206,291 via latest_block narrow fast path) -> incremental multi-block
+  //    catch-up ([206291..=206293] via unverifiedSuffixPack) -> save & reload via
+  //    loadNks1WithCheckpoint -> reset preserves state.checkpoint.
+  let savedPinnedBytes;
+  const catchupUrls = [];
+  const hCatchup = createHarness({
+    checkpointBytes: CP_291_NKC1,
+    fetchImpl: async (url) => {
+      catchupUrls.push(String(url));
+      if (String(url).includes("blocks/206291-")) {
+        return new Response(PACK_291, { status: 200 });
+      }
+      return new Response(PACK_3, { status: 200 });
+    },
+  });
+  try {
+    await hCatchup.boot();
+    await hCatchup.step({ type: "sync_requested", nowMs: 100 });
+    await hCatchup.step({ type: "head_fetched", manifest: m291, nowMs: 100 });
+    assert.equal(hCatchup.getState().tip.height, 206291n);
+    assert.equal(hCatchup.getState().tip.verifiedHeaderCount, 1);
+    assert.ok(catchupUrls[0].includes("packs/v1/blocks/206291-"));
+
+    await hCatchup.step({ type: "sync_requested", nowMs: 200 });
+    await hCatchup.step({ type: "head_fetched", manifest: mTail3, nowMs: 200 });
+    assert.equal(hCatchup.getState().state, "verified");
+    assert.equal(hCatchup.getState().tip.height, 206293n);
+    assert.equal(hCatchup.getState().tip.verifiedHeaderCount, 3);
+    assert.equal(hCatchup.getState().checkpoint.checkpointId, cp291.checkpointId);
+    savedPinnedBytes = hCatchup.getKernel().saveNks1();
+
+    // Reset clears tip and storage but preserves pinned checkpoint.
+    await hCatchup.step({ type: "reset" });
+    assert.equal(hCatchup.getState().tip, null);
+    assert.equal(hCatchup.getState().checkpoint.checkpointId, cp291.checkpointId);
+    assert.equal(
+      moldCheckpointJson(hCatchup.getKernel().checkpointJson(), LIMITS).checkpointId,
+      cp291.checkpointId
+    );
+  } finally {
+    hCatchup.destroy();
+  }
+
+  // Reload pinned state restores tip #206,293 & exact checkpoint.
+  const hReload = createHarness({
+    checkpointBytes: CP_291_NKC1,
+    initialSavedBytes: savedPinnedBytes,
+    fetchImpl: async () => new Response(PACK_3, { status: 200 }),
+  });
+  try {
+    await hReload.boot();
+    assert.equal(hReload.getState().state, "verified");
+    assert.equal(hReload.getState().restoredFromOpfs, true);
+    assert.equal(hReload.getState().tip.height, 206293n);
+    assert.equal(hReload.getState().checkpoint.checkpointId, cp291.checkpointId);
+    assert.equal(hReload.getCounts().clearCount, 0);
+  } finally {
+    hReload.destroy();
+  }
+
+  // Downgrade self-heal: unpinned NKS1 in store is rejected by loadNks1WithCheckpoint, cleared, and starts fresh pinned.
+  const unpinnedK = new NocketWasm(LIMITS.defaultRequiredK, LIMITS.defaultUpstreamCount);
+  unpinnedK.pokeProofPack(1, PACK_291);
+  const unpinnedSaved = unpinnedK.saveNks1();
+  unpinnedK.free();
+
+  const hDowngrade = createHarness({
+    checkpointBytes: CP_291_NKC1,
+    initialSavedBytes: unpinnedSaved,
+    fetchImpl: async () => new Response(PACK_291, { status: 200 }),
+  });
+  try {
+    await hDowngrade.boot();
+    assert.equal(hDowngrade.getCounts().clearCount, 1);
+    assert.equal(hDowngrade.getState().restoredFromOpfs, false);
+    assert.equal(hDowngrade.getState().tip, null);
+    assert.equal(hDowngrade.getState().checkpoint.checkpointId, cp291.checkpointId);
+  } finally {
+    hDowngrade.destroy();
+  }
+
+  // 4. checkpoint_conflict -> tamper_detected via isTamper + stop_polling!
+  const hTamper = createHarness({
+    checkpointBytes: CP_291_NKC1,
+    fetchImpl: async () => new Response(PACK_V3, { status: 200 }),
+  });
+  try {
+    await hTamper.boot();
+    await hTamper.step({ type: "sync_requested", nowMs: 100 });
+    await hTamper.step({ type: "head_fetched", manifest: mConflict291, nowMs: 100 });
+    assert.equal(hTamper.getState().state, "tamper_detected");
+    assert.equal(hTamper.getState().error.kind, "kernel_event_rejected");
+    assert.equal(hTamper.getState().error.code, "checkpoint_conflict");
+    assert.equal(hTamper.getState().error.isTamper, true);
+    assert.ok(hTamper.getCards().some((c) => c.type === "stop_polling"));
+  } finally {
+    hTamper.destroy();
+  }
 });

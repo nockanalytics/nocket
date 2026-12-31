@@ -4,12 +4,19 @@ import test from "node:test";
 import { createOpfsNks1Store, openNks1Store } from "../src/opfs.js";
 import {
   assertVerifiedMatchesManifest,
+  MAX_CHECKPOINT_ANCHOR_BYTES,
+  MAX_CHECKPOINT_BYTES,
   MAX_HEAD_JSON_BYTES,
+  moldCheckpointJson,
   moldKernelLimits,
   moldPackPlan,
   moldPokeOutcome,
   moldVerifiedTipJson,
+  moldWasmCodeError,
+  NKC1_MAGIC_BYTES,
+  NKC1_PREFIX_KEY_BYTES,
   PackMoldError,
+  parseCheckpointBytes,
   parseHeadManifest,
   parseMirrorOrigin,
   parsePackPath,
@@ -34,6 +41,9 @@ const SAMPLE_LIMITS = moldKernelLimits(
       "disconnected_proof_pack",
       "payload_too_large",
       "header_conflict_with_verified_cache",
+      "invalid_checkpoint",
+      "checkpoint_already_pinned",
+      "checkpoint_conflict",
     ],
     filter_epoch_size: 2048,
     max_filter_batch_bytes: 4 * 1024 * 1024,
@@ -51,6 +61,26 @@ const SAMPLE_LIMITS = moldKernelLimits(
     rpc_path_get_transaction_details:
       "/nockchain.public.v2.NockchainBlockService/GetTransactionDetails",
     scanner_error_codes: ["block_id_mismatch", "divergence", "unsupported_legacy_pubkey"],
+    nkc1_magic: "NKC1",
+    max_checkpoint_anchor_bytes: MAX_CHECKPOINT_ANCHOR_BYTES,
+    max_checkpoint_bytes: MAX_CHECKPOINT_BYTES,
+    checkpoint_error_codes: [
+      "bad_magic",
+      "unsupported_proof_kind",
+      "discontinuous_range",
+      "block_id_mismatch",
+    ],
+    save_error_codes: [
+      "anchor_too_large",
+      "checkpoint_downgrade",
+      "checkpoint_mismatch",
+      "verify_failed",
+    ],
+    anchor_too_large_save_code: "anchor_too_large",
+    tamper_reducer_error_codes: [
+      "header_conflict_with_verified_cache",
+      "checkpoint_conflict",
+    ],
   })
 );
 
@@ -493,4 +523,125 @@ test("moldPackPlan validates exact schema, consecutive heights, and verify_from_
     () => moldPackPlan(JSON.stringify({ ...valid, entries: [] }), SAMPLE_LIMITS),
     "invalid_wasm_json"
   );
+});
+
+test("parseCheckpointBytes, moldCheckpointJson, moldWasmCodeError, isTamper, and scoped OPFS fail closed", async () => {
+  assert.equal(NKC1_PREFIX_KEY_BYTES, 265);
+
+  // parseCheckpointBytes: defensive copy, magic, min/max bounds.
+  const validRaw = new Uint8Array([...NKC1_MAGIC_BYTES, 0x01, 0x00]);
+  const copy = parseCheckpointBytes(validRaw);
+  assert.deepEqual(copy, validRaw);
+  validRaw[4] = 0xff;
+  assert.equal(copy[4], 0x01, "parseCheckpointBytes must return an independent defensive copy");
+
+  assertMoldCode(() => parseCheckpointBytes("NKC1"), "invalid_checkpoint");
+  assertMoldCode(() => parseCheckpointBytes(new Uint8Array([0x4e, 0x4b, 0x43])), "invalid_checkpoint");
+  assertMoldCode(() => parseCheckpointBytes(new Uint8Array([0x4e, 0x4b, 0x53, 0x31])), "invalid_checkpoint");
+  const tooLarge = new Uint8Array(MAX_CHECKPOINT_BYTES + 1);
+  tooLarge.set(NKC1_MAGIC_BYTES, 0);
+  assertMoldCode(() => parseCheckpointBytes(tooLarge), "invalid_checkpoint");
+
+  // moldCheckpointJson: valid Pinned, filter_anchor, StarkV1, and strict refusal matrix.
+  assert.equal(moldCheckpointJson(undefined, SAMPLE_LIMITS), null);
+  assert.equal(moldCheckpointJson(null, SAMPLE_LIMITS), null);
+  assertMoldCode(() => moldCheckpointJson(123, SAMPLE_LIMITS), "invalid_wasm_json");
+
+  const baseCp = {
+    schema_version: 1,
+    network: "mainnet",
+    checkpoint_id: "a".repeat(64),
+    height: "206292",
+    block_id: "62pkTGeAai3vL27vmER1DQF1w2JBNqneUrCnk7ddH1eN5XpsWDzhMz9",
+    parent: "7jHmxzZXqSuqZjNJcKDAH1vAYVvt17UJ1XkSENj28zDwyYRA1eyDLXj",
+    timestamp: "9223372093658978871",
+    epoch_counter: "661",
+    target_hex: "0xff",
+    accumulated_work_hex: "0x3d9c375be72e1f01a",
+    filter_anchor: {
+      first_height: "204800",
+      filter_header: "b".repeat(64),
+    },
+    proof: { tag: "pinned" },
+  };
+  const molded = moldCheckpointJson(JSON.stringify(baseCp), SAMPLE_LIMITS);
+  assert.equal(molded.height, 206292n);
+  assert.equal(molded.filterAnchor.firstHeight, 204800n);
+  assert.equal(molded.proof.tag, "pinned");
+
+  const starkMolded = moldCheckpointJson(
+    JSON.stringify({
+      ...baseCp,
+      filter_anchor: null,
+      proof: { tag: "stark_v1", byte_len: 16, digest: "c".repeat(64) },
+    }),
+    SAMPLE_LIMITS
+  );
+  assert.equal(starkMolded.filterAnchor, null);
+  assert.deepEqual(starkMolded.proof, { tag: "stark_v1", byteLen: 16, digest: "c".repeat(64) });
+
+  const badMutations = [
+    (o) => { o.extra = true; },
+    (o) => { delete o.checkpoint_id; },
+    (o) => { o.network = "testnet"; },
+    (o) => { o.target_hex = "0x0"; },
+    (o) => { o.accumulated_work_hex = "0x0"; },
+    (o) => { o.parent = o.block_id; },
+    (o) => { o.filter_anchor.first_height = "204801"; }, // unaligned
+    (o) => { o.filter_anchor.first_height = "206848"; }, // > height
+    (o) => { o.filter_anchor.filter_header = "0".repeat(64); }, // genesis prev
+    (o) => { o.proof = { tag: "unknown" }; },
+    (o) => { o.proof = { tag: "stark_v1", byte_len: 524289, digest: "c".repeat(64) }; },
+  ];
+  for (const mutate of badMutations) {
+    const copyObj = structuredClone(baseCp);
+    mutate(copyObj);
+    assertMoldCode(
+      () => moldCheckpointJson(JSON.stringify(copyObj), SAMPLE_LIMITS),
+      "invalid_wasm_json"
+    );
+  }
+
+  // moldPokeOutcome tags isTamper strictly from limits.tamperReducerErrorCodes.
+  const tamperOut = moldPokeOutcome(
+    JSON.stringify({ tag: "event_rejected", request_id: 1, code: "checkpoint_conflict" }),
+    SAMPLE_LIMITS
+  );
+  assert.equal(tamperOut.error.isTamper, true);
+  const nonTamperOut = moldPokeOutcome(
+    JSON.stringify({ tag: "event_rejected", request_id: 2, code: "disconnected_proof_pack" }),
+    SAMPLE_LIMITS
+  );
+  assert.equal(nonTamperOut.error.isTamper, false);
+
+  // moldWasmCodeError projects recognized and unrecognized codes cleanly.
+  assert.deepEqual(
+    moldWasmCodeError('{"code":"unsupported_proof_kind"}', SAMPLE_LIMITS, "invalid_checkpoint"),
+    { kind: "vane", code: "unsupported_proof_kind", detail: "unsupported_proof_kind" }
+  );
+  assert.deepEqual(
+    moldWasmCodeError('{"code":"anchor_too_large"}', SAMPLE_LIMITS, "opfs_too_large"),
+    { kind: "vane", code: "anchor_too_large", detail: "anchor_too_large" }
+  );
+  assert.deepEqual(
+    moldWasmCodeError('{"code":"unknown_future_code"}', SAMPLE_LIMITS, "invalid_checkpoint"),
+    { kind: "unrecognized_kernel_code", rawCode: "unknown_future_code" }
+  );
+
+  // Scoped OPFS file name uses state-<checkpointId>.nks1 and rejects traversal/non-hex IDs.
+  const seenFileNames = [];
+  const dirStub = {
+    async getFileHandle(name) {
+      seenFileNames.push(name);
+      const err = new Error("missing");
+      err.name = "NotFoundError";
+      throw err;
+    },
+  };
+  const cpId = "d".repeat(64);
+  const scopedStore = createOpfsNks1Store(dirStub, SAMPLE_LIMITS, cpId);
+  assert.equal(await scopedStore.load(), null);
+  assert.deepEqual(seenFileNames, [`state-${cpId}.nks1`]);
+  assertMoldCode(() => createOpfsNks1Store(dirStub, SAMPLE_LIMITS, "../evil"), "invalid_checkpoint");
+  await assertRejectsMoldCode(openNks1Store(SAMPLE_LIMITS, undefined, "ZZZ"), "invalid_checkpoint");
 });

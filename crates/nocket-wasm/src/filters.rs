@@ -16,6 +16,10 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use nocket_core::checkpoint::{
+    verify_filter_batch_for_checkpoint, Checkpoint, CheckpointError, CheckpointId,
+    FilterBatchBinding,
+};
 use nocket_core::filter::{
     decode_filter_batch, verify_filter_header_chain, FilterError, FilterHeader, MAX_WATCHLIST_LEN,
 };
@@ -30,7 +34,9 @@ use nocket_core::rpc::{
 };
 use nocket_core::{Digest, Header};
 
-use crate::vane::{kofn_error_code, KOFN_ERROR_CODES};
+use crate::vane::{
+    checkpoint_error_code, kofn_error_code, CHECKPOINT_ERROR_CODES, KOFN_ERROR_CODES,
+};
 
 /// Maximum uncompressed gRPC-Web trailers frame size (`0x80` frame, 8 KiB).
 pub const MAX_GRPC_WEB_TRAILERS_BYTES: usize = 8_192;
@@ -86,6 +92,7 @@ pub enum ScannerError {
     Filter(FilterError),
     Ledger(LedgerError),
     Mold(MoldError),
+    Checkpoint(CheckpointError),
     Own(ScannerOwnError),
 }
 
@@ -179,13 +186,14 @@ error_code_table!(SCANNER_OWN_ERROR_CODES, scanner_own_error_code, ScannerOwnErr
 });
 
 /// Derive the deduplicated catalog of every leaf code emitted by [`ScannerError::code`]
-/// directly from the 5 compile-time-exhaustive `error_code_table!` tables.
+/// directly from the 6 compile-time-exhaustive `error_code_table!` tables.
 pub fn scanner_error_codes() -> Vec<&'static str> {
-    let tables: [&[&'static str]; 5] = [
+    let tables: [&[&'static str]; 6] = [
         KOFN_ERROR_CODES,
         FILTER_ERROR_CODES,
         LEDGER_ERROR_CODES,
         MOLD_ERROR_CODES,
+        CHECKPOINT_ERROR_CODES,
         SCANNER_OWN_ERROR_CODES,
     ];
     let mut out = Vec::new();
@@ -206,6 +214,7 @@ impl ScannerError {
             Self::Filter(err) => filter_error_code(err),
             Self::Ledger(err) => ledger_error_code(err),
             Self::Mold(err) => mold_error_code(err),
+            Self::Checkpoint(err) => checkpoint_error_code(err),
             Self::Own(err) => scanner_own_error_code(err),
         }
     }
@@ -473,6 +482,7 @@ struct ScannedBatchCursor {
     end_filter_header: FilterHeader,
     tip_block_id: Digest,
     header_bound_count: u32,
+    verified_checkpoint_id: Option<CheckpointId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -636,6 +646,7 @@ impl VaneFilterScanner {
         expected_end_filter_header_hex: &str,
         expected_first_height: u64,
         expected_last_height: u64,
+        checkpoint: Option<&Checkpoint>,
         header_at: F,
     ) -> Result<String, ScannerError>
     where
@@ -683,6 +694,14 @@ impl VaneFilterScanner {
         let verified_end = verify_filter_header_chain(prev, &filters, expected_end)
             .map_err(ScannerError::Filter)?;
 
+        let verified_checkpoint_id = if let Some(cp) = checkpoint {
+            let binding = verify_filter_batch_for_checkpoint(cp, Some(prev), &filters)
+                .map_err(ScannerError::Checkpoint)?;
+            matches!(binding, FilterBatchBinding::Included { .. }).then(|| cp.checkpoint_id())
+        } else {
+            None
+        };
+
         let mut header_bound_count = 0u32;
         for f in &filters {
             if let Some(hdr) = header_at(f.height()) {
@@ -705,6 +724,7 @@ impl VaneFilterScanner {
             end_filter_header: verified_end,
             tip_block_id,
             header_bound_count,
+            verified_checkpoint_id,
         };
 
         enum BatchReconcile {
@@ -721,7 +741,8 @@ impl VaneFilterScanner {
                 if existing.last_height == expected_last_height
                     && existing.prev_filter_header == prev
                     && existing.end_filter_header == verified_end
-                    && existing.tip_block_id == tip_block_id =>
+                    && existing.tip_block_id == tip_block_id
+                    && existing.verified_checkpoint_id == verified_checkpoint_id =>
             {
                 BatchReconcile::AlreadyScanned
             }
@@ -892,6 +913,7 @@ impl VaneFilterScanner {
         tip_height: u64,
         tip_block_id_b58: &str,
         tip_filter_header_hex: &str,
+        checkpoint: Option<&Checkpoint>,
         header_at: F,
     ) -> Result<(), ScannerError>
     where
@@ -910,6 +932,36 @@ impl VaneFilterScanner {
             .map_err(|_| ScannerError::Own(ScannerOwnError::InvalidBase58Digest))?;
         let tip_filter_header =
             FilterHeader::from_hex(tip_filter_header_hex).map_err(ScannerError::Filter)?;
+
+        let required_fa_checkpoint = match checkpoint {
+            Some(cp) => {
+                cp.verify_proof().map_err(ScannerError::Checkpoint)?;
+                match cp.anchor().filter_anchor() {
+                    Some(fa) => {
+                        if first_height != fa.first_height() {
+                            return Err(ScannerError::Checkpoint(
+                                CheckpointError::FilterAnchorFirstHeightMismatch {
+                                    anchor_first_height: fa.first_height(),
+                                    batch_first_height: first_height,
+                                },
+                            ));
+                        }
+                        if tip_height < cp.anchor().height() {
+                            return Err(ScannerError::Checkpoint(
+                                CheckpointError::DiscontinuousFilterRange {
+                                    checkpoint_height: cp.anchor().height(),
+                                    first_height,
+                                    last_height: tip_height,
+                                },
+                            ));
+                        }
+                        Some((cp.anchor().height(), cp.checkpoint_id()))
+                    }
+                    None => None,
+                }
+            }
+            None => None,
+        };
 
         if let Some(pinned) = self.pinned_first_height {
             if pinned != first_height {
@@ -931,12 +983,21 @@ impl VaneFilterScanner {
         let mut expected_next_first = first_height;
         let mut expected_prev_header = FilterHeader::GENESIS_PREV;
         let mut final_cursor: Option<ScannedBatchCursor> = None;
+        let mut checkpoint_anchor_verified = required_fa_checkpoint.is_none();
 
         for (&batch_first, &cursor) in self.committed_batches.range(first_height..=tip_height) {
             if batch_first != expected_next_first
                 || cursor.prev_filter_header != expected_prev_header
             {
                 return Err(ScannerError::Own(ScannerOwnError::ScanContinuityMismatch));
+            }
+            if let Some((cp_h, cp_id)) = required_fa_checkpoint {
+                if batch_first <= cp_h
+                    && cp_h <= cursor.last_height
+                    && cursor.verified_checkpoint_id == Some(cp_id)
+                {
+                    checkpoint_anchor_verified = true;
+                }
             }
             expected_prev_header = cursor.end_filter_header;
             final_cursor = Some(cursor);
@@ -957,6 +1018,17 @@ impl VaneFilterScanner {
             || last_cursor.end_filter_header != tip_filter_header
         {
             return Err(ScannerError::Own(ScannerOwnError::TipMismatch));
+        }
+        if let Some((cp_h, _)) = required_fa_checkpoint {
+            if !checkpoint_anchor_verified {
+                return Err(ScannerError::Checkpoint(
+                    CheckpointError::DiscontinuousFilterRange {
+                        checkpoint_height: cp_h,
+                        first_height,
+                        last_height: tip_height,
+                    },
+                ));
+            }
         }
 
         if let Some(hdr) = header_at(tip_height) {
@@ -1771,6 +1843,7 @@ mod tests {
                 &bad_chain.to_hex(),
                 206_291,
                 206_292,
+                None,
                 |h| vane.verified_header(h),
             ),
             Err(ScannerError::Filter(FilterError::BlockIdMismatch {
@@ -1787,6 +1860,7 @@ mod tests {
                 &end_hex,
                 206_291,
                 206_292,
+                None,
                 |h| vane.verified_header(h),
             ),
             "scan honest",
@@ -1872,6 +1946,7 @@ mod tests {
                 206_292,
                 &h292.block_id().to_base58(),
                 &end_hex,
+                None,
                 |h| vane.verified_header(h),
             ),
             "finalize scan",
@@ -1930,6 +2005,7 @@ mod tests {
                 &chain_50.to_hex(),
                 2048,
                 2050,
+                None,
                 |_| None,
             ),
             "scan 50",
@@ -1944,6 +2020,7 @@ mod tests {
                 &chain_50.to_hex(),
                 2048,
                 2050,
+                None,
                 |_| None,
             ),
             Err(ScannerError::Own(ScannerOwnError::PendingBatchExists))
@@ -1996,7 +2073,14 @@ mod tests {
         ok(scanner.commit_hit_block(|_| None), "commit 2049");
         ok(scanner.mark_batch_scanned(2048), "mark 50");
         ok(
-            scanner.finalize_scan(2048, 2050, &b2050.to_base58(), &chain_50.to_hex(), |_| None),
+            scanner.finalize_scan(
+                2048,
+                2050,
+                &b2050.to_base58(),
+                &chain_50.to_hex(),
+                None,
+                |_| None,
+            ),
             "fin 50",
         );
         assert!(scanner
@@ -2027,6 +2111,7 @@ mod tests {
                 &chain_51.to_hex(),
                 2048,
                 2051,
+                None,
                 |_| None,
             ),
             "scan 51",
@@ -2086,6 +2171,7 @@ mod tests {
                 &chain_51.to_hex(),
                 2048,
                 2051,
+                None,
                 |_| None,
             ),
             "scan 51 retry",
@@ -2130,6 +2216,7 @@ mod tests {
                 &reorg_chain.to_hex(),
                 2048,
                 2052,
+                None,
                 |_| None,
             ),
             "scan reorg",
@@ -2183,13 +2270,16 @@ mod tests {
                 &chain_a.to_hex(),
                 2048,
                 2048,
+                None,
                 |_| None,
             ),
             "scan a",
         );
         ok(scanner.mark_batch_scanned(2048), "mark a");
         ok(
-            scanner.finalize_scan(2048, 2048, &b0.to_base58(), &chain_a.to_hex(), |_| None),
+            scanner.finalize_scan(2048, 2048, &b0.to_base58(), &chain_a.to_hex(), None, |_| {
+                None
+            }),
             "fin a",
         );
 
@@ -2206,6 +2296,7 @@ mod tests {
                 &chain_shifted.to_hex(),
                 2050,
                 2050,
+                None,
                 |_| None,
             ),
             Err(ScannerError::Own(ScannerOwnError::FirstHeightChanged))
@@ -2219,6 +2310,7 @@ mod tests {
                 &chain_b_broken.to_hex(),
                 2049,
                 2049,
+                None,
                 |_| None,
             ),
             "scan broken b",
@@ -2230,13 +2322,16 @@ mod tests {
                 2049,
                 &b1.to_base58(),
                 &chain_b_broken.to_hex(),
+                None,
                 |_| None,
             ),
             Err(ScannerError::Own(ScannerOwnError::ScanContinuityMismatch))
         );
         // Tip mismatch rejected on finalizeScan.
         assert_eq!(
-            scanner.finalize_scan(2048, 2048, &b1.to_base58(), &chain_a.to_hex(), |_| None),
+            scanner.finalize_scan(2048, 2048, &b1.to_base58(), &chain_a.to_hex(), None, |_| {
+                None
+            }),
             Err(ScannerError::Own(ScannerOwnError::TipMismatch))
         );
 
@@ -2259,7 +2354,7 @@ mod tests {
             "c10",
         );
         let _ = ok(
-            s2.scan_filter_batch(&b10, &genesis_hex, &c10.to_hex(), 10, 10, |_| None),
+            s2.scan_filter_batch(&b10, &genesis_hex, &c10.to_hex(), 10, 10, None, |_| None),
             "scan 10",
         );
 
@@ -2364,6 +2459,7 @@ mod tests {
                 &big_chain.to_hex(),
                 20,
                 21,
+                None,
                 |_| None,
             ),
             "scan big",
@@ -2415,7 +2511,7 @@ mod tests {
             "c_low",
         );
         let _ = ok(
-            s_orphan.scan_filter_batch(&b_low, &genesis_hex, &c_low.to_hex(), 0, 0, |_| None),
+            s_orphan.scan_filter_batch(&b_low, &genesis_hex, &c_low.to_hex(), 0, 0, None, |_| None),
             "scan low",
         );
         ok(s_orphan.mark_batch_scanned(0), "mark low");
@@ -2428,13 +2524,302 @@ mod tests {
             "c_hi",
         );
         let _ = ok(
-            s_orphan.scan_filter_batch(&b_hi, &genesis_hex, &c_hi.to_hex(), 2048, 2048, |_| None),
+            s_orphan.scan_filter_batch(
+                &b_hi,
+                &genesis_hex,
+                &c_hi.to_hex(),
+                2048,
+                2048,
+                None,
+                |_| None,
+            ),
             "scan hi",
         );
         ok(s_orphan.mark_batch_scanned(2048), "mark hi");
         assert_eq!(
-            s_orphan.finalize_scan(2048, 2048, &b_hi_id.to_base58(), &c_hi.to_hex(), |_| None),
+            s_orphan.finalize_scan(
+                2048,
+                2048,
+                &b_hi_id.to_base58(),
+                &c_hi.to_hex(),
+                None,
+                |_| None
+            ),
             Err(ScannerError::Own(ScannerOwnError::ScanContinuityMismatch))
+        );
+    }
+
+    #[test]
+    fn scanner_enforces_checkpoint_filter_anchor_and_sec02_truncation_and_retroactive_pin() {
+        use nocket_core::checkpoint::{CheckpointAnchor, CheckpointProof, FilterAnchor, Network};
+        use nocket_core::{BigNum, Target, Work};
+
+        let alice = test_digest(1200);
+        let b_59 = test_digest(1259);
+        let b_60 = test_digest(1260);
+        let b_61 = test_digest(1261);
+        let b_62 = test_digest(1262);
+        let genesis_hex = FilterHeader::GENESIS_PREV.to_hex();
+
+        let f_59 = ok(BlockFilter::encode(40_959, b_59, &[]), "f_59");
+        let f_60 = ok(
+            BlockFilter::encode(40_960, b_60, &[Identity::FirstName(alice)]),
+            "f_60",
+        );
+        let f_61 = ok(BlockFilter::encode(40_961, b_61, &[]), "f_61");
+        let f_62 = ok(BlockFilter::encode(40_962, b_62, &[]), "f_62");
+
+        let fh_60 = ok(
+            compute_filter_header_chain(FilterHeader::GENESIS_PREV, core::slice::from_ref(&f_60)),
+            "fh_60",
+        );
+        let fh_61 = ok(
+            compute_filter_header_chain(fh_60, core::slice::from_ref(&f_61)),
+            "fh_61",
+        );
+        let fh_62 = ok(
+            compute_filter_header_chain(fh_61, core::slice::from_ref(&f_62)),
+            "fh_62",
+        );
+
+        let target = Target::new(ok(BigNum::from_le_bytes(&[0xff]), "target"));
+        let work = Work::new(ok(BigNum::from_le_bytes(&[0x01, 0x02]), "work"));
+        let fa = ok(FilterAnchor::new(40_960, fh_61), "fa");
+        let cp = Checkpoint::new(
+            ok(
+                CheckpointAnchor::new(
+                    Network::Mainnet,
+                    40_961,
+                    b_61,
+                    b_60,
+                    170_141_183_460_469_231,
+                    1,
+                    target,
+                    work,
+                    Some(fa),
+                ),
+                "anchor",
+            ),
+            CheckpointProof::Pinned,
+        );
+
+        // 1. Tampered filter at 40960 fails with FilterHeaderMismatch.
+        let mut s = VaneFilterScanner::new();
+        let f_60_bad = ok(BlockFilter::encode(40_960, b_60, &[]), "f_60_bad");
+        let fh_61_bad = ok(
+            compute_filter_header_chain(
+                FilterHeader::GENESIS_PREV,
+                &[f_60_bad.clone(), f_61.clone()],
+            ),
+            "fh_61_bad",
+        );
+        let bad_batch = ok(encode_filter_batch(&[f_60_bad, f_61.clone()]), "bad_batch");
+        assert_eq!(
+            s.scan_filter_batch(
+                &bad_batch,
+                &genesis_hex,
+                &fh_61_bad.to_hex(),
+                40_960,
+                40_961,
+                Some(&cp),
+                |_| None,
+            ),
+            Err(ScannerError::Checkpoint(
+                CheckpointError::FilterHeaderMismatch {
+                    expected: fh_61,
+                    observed: fh_61_bad,
+                }
+            ))
+        );
+
+        // 2. first_h < fa.first_height fails with FilterAnchorFirstHeightMismatch.
+        let fh_before = ok(
+            compute_filter_header_chain(
+                FilterHeader::GENESIS_PREV,
+                &[f_59.clone(), f_60.clone(), f_61.clone()],
+            ),
+            "fh_before",
+        );
+        let before_batch = ok(
+            encode_filter_batch(&[f_59, f_60.clone(), f_61.clone()]),
+            "before",
+        );
+        assert_eq!(
+            s.scan_filter_batch(
+                &before_batch,
+                &genesis_hex,
+                &fh_before.to_hex(),
+                40_959,
+                40_961,
+                Some(&cp),
+                |_| None,
+            ),
+            Err(ScannerError::Checkpoint(
+                CheckpointError::FilterAnchorFirstHeightMismatch {
+                    anchor_first_height: 40_960,
+                    batch_first_height: 40_959,
+                }
+            ))
+        );
+
+        // 3. SEC-02 truncation: scanning only [40960] and calling finalize_scan before cp_h (40961)
+        //    MUST fail closed with DiscontinuousFilterRange.
+        let b_60_only = ok(encode_filter_batch(core::slice::from_ref(&f_60)), "b_60");
+        let _ = ok(
+            s.scan_filter_batch(
+                &b_60_only,
+                &genesis_hex,
+                &fh_60.to_hex(),
+                40_960,
+                40_960,
+                Some(&cp),
+                |_| None,
+            ),
+            "scan 40960",
+        );
+        ok(s.mark_batch_scanned(40_960), "mark 40960");
+        assert_eq!(
+            s.finalize_scan(
+                40_960,
+                40_960,
+                &b_60.to_base58(),
+                &fh_60.to_hex(),
+                Some(&cp),
+                |_| None
+            ),
+            Err(ScannerError::Checkpoint(
+                CheckpointError::DiscontinuousFilterRange {
+                    checkpoint_height: 40_961,
+                    first_height: 40_960,
+                    last_height: 40_960,
+                }
+            ))
+        );
+
+        // 4. Mid-span Included [40961] with prev = fh_60 verifies; Extended [40962] rejects wrong
+        //    prev and accepts fh_61; finalize_scan [40960..=40962] succeeds.
+        let b_61_only = ok(encode_filter_batch(core::slice::from_ref(&f_61)), "b_61");
+        let _ = ok(
+            s.scan_filter_batch(
+                &b_61_only,
+                &fh_60.to_hex(),
+                &fh_61.to_hex(),
+                40_961,
+                40_961,
+                Some(&cp),
+                |_| None,
+            ),
+            "scan mid 40961",
+        );
+        ok(s.mark_batch_scanned(40_961), "mark 40961");
+
+        let b_62_only = ok(encode_filter_batch(core::slice::from_ref(&f_62)), "b_62");
+        let wrong_fh_62 = ok(
+            compute_filter_header_chain(fh_60, core::slice::from_ref(&f_62)),
+            "wrong fh_62",
+        );
+        assert_eq!(
+            s.scan_filter_batch(
+                &b_62_only,
+                &fh_60.to_hex(),
+                &wrong_fh_62.to_hex(),
+                40_962,
+                40_962,
+                Some(&cp),
+                |_| None,
+            ),
+            Err(ScannerError::Checkpoint(
+                CheckpointError::FilterHeaderMismatch {
+                    expected: fh_61,
+                    observed: fh_60,
+                }
+            ))
+        );
+        let _ = ok(
+            s.scan_filter_batch(
+                &b_62_only,
+                &fh_61.to_hex(),
+                &fh_62.to_hex(),
+                40_962,
+                40_962,
+                Some(&cp),
+                |_| None,
+            ),
+            "scan ext 40962",
+        );
+        ok(s.mark_batch_scanned(40_962), "mark 40962");
+        ok(
+            s.finalize_scan(
+                40_960,
+                40_962,
+                &b_62.to_base58(),
+                &fh_62.to_hex(),
+                Some(&cp),
+                |_| None,
+            ),
+            "finalize 40960..=40962",
+        );
+
+        // 5. SEC-02 retroactive pin: batch scanned while unpinned (verified_checkpoint_id == None)
+        //    MUST be rejected by finalize_scan(Some(&cp)) until re-scanned against cp.
+        let mut s_retro = VaneFilterScanner::new();
+        let b_60_61 = ok(encode_filter_batch(&[f_60, f_61]), "b_60_61");
+        let _ = ok(
+            s_retro.scan_filter_batch(
+                &b_60_61,
+                &genesis_hex,
+                &fh_61.to_hex(),
+                40_960,
+                40_961,
+                None,
+                |_| None,
+            ),
+            "scan unpinned",
+        );
+        ok(s_retro.mark_batch_scanned(40_960), "mark unpinned");
+        assert_eq!(
+            s_retro.finalize_scan(
+                40_960,
+                40_961,
+                &b_61.to_base58(),
+                &fh_61.to_hex(),
+                Some(&cp),
+                |_| None,
+            ),
+            Err(ScannerError::Checkpoint(
+                CheckpointError::DiscontinuousFilterRange {
+                    checkpoint_height: 40_961,
+                    first_height: 40_960,
+                    last_height: 40_961,
+                }
+            ))
+        );
+        // Re-scanning with Some(&cp) must NOT take AlreadyScanned (stamps verified_checkpoint_id)
+        // and then finalize_scan succeeds.
+        let rescan_json = ok(
+            s_retro.scan_filter_batch(
+                &b_60_61,
+                &genesis_hex,
+                &fh_61.to_hex(),
+                40_960,
+                40_961,
+                Some(&cp),
+                |_| None,
+            ),
+            "rescan pinned",
+        );
+        assert!(rescan_json.contains("\"already_scanned\":false"));
+        ok(s_retro.mark_batch_scanned(40_960), "mark rescan");
+        ok(
+            s_retro.finalize_scan(
+                40_960,
+                40_961,
+                &b_61.to_base58(),
+                &fh_61.to_hex(),
+                Some(&cp),
+                |_| None,
+            ),
+            "finalize after rescan",
         );
     }
 }

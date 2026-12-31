@@ -14,7 +14,7 @@ use core::fmt;
 use nocket_pow::work::{block_work, MAX_TIP5_ATOM};
 use nocket_pow::{
     split_header_pack as pow_split_header_pack, verify_header_pack as pow_verify_header_pack,
-    BigNum, Digest, Header, ProofKind, Target, VerifyError, Work,
+    BigNum, Digest, Header, ProofKind, SplitPack, Target, VerifyError, Work,
 };
 
 use crate::filter::{
@@ -865,7 +865,31 @@ fn read_bignum(bytes: &[u8], off: &mut usize) -> Result<BigNum, CheckpointError>
     BigNum::from_le_bytes(slice).map_err(CheckpointError::InvalidBigNum)
 }
 
-fn classify_binding_range(
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PackEnvelopeError {
+    PackTooLarge,
+    EmptyPack,
+    TooManyHeaders,
+}
+
+pub(crate) fn check_npk1_envelope(bytes: &[u8]) -> Result<(), PackEnvelopeError> {
+    if bytes.len() > MAX_PROOF_PACK_BYTES {
+        return Err(PackEnvelopeError::PackTooLarge);
+    }
+    if bytes.len() >= 8 && &bytes[0..4] == NPK1_MAGIC {
+        let count = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        if count == 0 {
+            return Err(PackEnvelopeError::EmptyPack);
+        }
+        let count_usize = usize::try_from(count).map_err(|_| PackEnvelopeError::TooManyHeaders)?;
+        if count_usize > MAX_HEADERS_PER_PACK {
+            return Err(PackEnvelopeError::TooManyHeaders);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn classify_binding_range(
     checkpoint_height: u64,
     first_height: u64,
     last_height: u64,
@@ -877,6 +901,60 @@ fn classify_binding_range(
     } else {
         None
     }
+}
+
+pub(crate) fn check_split_pack_against_checkpoint(
+    split: &SplitPack,
+    checkpoint: &Checkpoint,
+) -> Result<CheckpointBindingKind, CheckpointError> {
+    checkpoint.verify_proof()?;
+    let anchor = checkpoint.anchor();
+    let kind = classify_binding_range(anchor.height(), split.first_height, split.last_height)
+        .ok_or(CheckpointError::DiscontinuousRange {
+            checkpoint_height: anchor.height(),
+            first_height: split.first_height,
+            last_height: split.last_height,
+        })?;
+    match kind {
+        CheckpointBindingKind::Included => {
+            let idx = checked_offset(anchor.height(), split.first_height).ok_or(
+                CheckpointError::DiscontinuousRange {
+                    checkpoint_height: anchor.height(),
+                    first_height: split.first_height,
+                    last_height: split.last_height,
+                },
+            )?;
+            let entry = split
+                .entries
+                .get(idx)
+                .ok_or(CheckpointError::DiscontinuousRange {
+                    checkpoint_height: anchor.height(),
+                    first_height: split.first_height,
+                    last_height: split.last_height,
+                })?;
+            verify_core_anchor_fields(
+                anchor,
+                entry.block_id,
+                entry.parent,
+                &entry.target,
+                &entry.accumulated_work,
+            )?;
+        }
+        CheckpointBindingKind::Extended => {
+            let first = split.entries.first().ok_or(CheckpointError::EmptyHeaders)?;
+            if first.parent != anchor.block_id() {
+                return Err(CheckpointError::ParentMismatch);
+            }
+            verify_work_extension(
+                anchor.accumulated_work(),
+                first.height,
+                first.pow_kind,
+                &first.target,
+                &first.accumulated_work,
+            )?;
+        }
+    }
+    Ok(kind)
 }
 
 fn checked_offset(anchor_height: u64, first_height: u64) -> Option<usize> {
@@ -1032,70 +1110,15 @@ pub fn verify_pack_against_checkpoint(
     checkpoint: &Checkpoint,
 ) -> Result<(Vec<Header>, CheckpointBinding), CheckpointError> {
     checkpoint.verify_proof()?;
-    if pack_bytes.len() > MAX_PROOF_PACK_BYTES {
-        return Err(CheckpointError::PackTooLarge);
-    }
-    if pack_bytes.len() >= 8 && &pack_bytes[0..4] == NPK1_MAGIC {
-        let count =
-            u32::from_le_bytes([pack_bytes[4], pack_bytes[5], pack_bytes[6], pack_bytes[7]]);
-        if count == 0 {
-            return Err(CheckpointError::EmptyHeaders);
-        }
-        let count_usize = usize::try_from(count).map_err(|_| CheckpointError::TooManyHeaders)?;
-        if count_usize > MAX_HEADERS_PER_PACK {
-            return Err(CheckpointError::TooManyHeaders);
-        }
-    }
+    check_npk1_envelope(pack_bytes).map_err(|err| match err {
+        PackEnvelopeError::PackTooLarge => CheckpointError::PackTooLarge,
+        PackEnvelopeError::EmptyPack => CheckpointError::EmptyHeaders,
+        PackEnvelopeError::TooManyHeaders => CheckpointError::TooManyHeaders,
+    })?;
 
     let split = pow_split_header_pack(pack_bytes, MAX_PROOF_PACK_BYTES, MAX_HEADERS_PER_PACK)
         .map_err(CheckpointError::Verify)?;
-
-    let anchor = checkpoint.anchor();
-    let kind = classify_binding_range(anchor.height(), split.first_height, split.last_height)
-        .ok_or(CheckpointError::DiscontinuousRange {
-            checkpoint_height: anchor.height(),
-            first_height: split.first_height,
-            last_height: split.last_height,
-        })?;
-    match kind {
-        CheckpointBindingKind::Included => {
-            let idx = checked_offset(anchor.height(), split.first_height).ok_or(
-                CheckpointError::DiscontinuousRange {
-                    checkpoint_height: anchor.height(),
-                    first_height: split.first_height,
-                    last_height: split.last_height,
-                },
-            )?;
-            let entry = split
-                .entries
-                .get(idx)
-                .ok_or(CheckpointError::DiscontinuousRange {
-                    checkpoint_height: anchor.height(),
-                    first_height: split.first_height,
-                    last_height: split.last_height,
-                })?;
-            verify_core_anchor_fields(
-                anchor,
-                entry.block_id,
-                entry.parent,
-                &entry.target,
-                &entry.accumulated_work,
-            )?;
-        }
-        CheckpointBindingKind::Extended => {
-            let first = split.entries.first().ok_or(CheckpointError::EmptyHeaders)?;
-            if first.parent != anchor.block_id() {
-                return Err(CheckpointError::ParentMismatch);
-            }
-            verify_work_extension(
-                anchor.accumulated_work(),
-                first.height,
-                first.pow_kind,
-                &first.target,
-                &first.accumulated_work,
-            )?;
-        }
-    }
+    let _ = check_split_pack_against_checkpoint(&split, checkpoint)?;
 
     let headers = pow_verify_header_pack(pack_bytes, None).map_err(CheckpointError::Verify)?;
     let binding = verify_headers_against_checkpoint(&headers, checkpoint)?;
@@ -1210,5 +1233,99 @@ pub fn verify_filter_header_against_checkpoint(
                 Ok(at_anchor)
             }
         }
+    }
+}
+
+/// Typed outcome of [`verify_filter_batch_for_checkpoint`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FilterBatchBinding {
+    NoFilterAnchor,
+    OutOfRange,
+    UncheckedWithoutPrev,
+    Included { end: FilterHeader },
+    Extended { end: FilterHeader },
+}
+
+/// Single-owner `FilterAnchor` batch verification policy shared by `reducer` (`prev = None`) and
+/// `nocket-wasm` (`prev = Some(prev_filter_header)`).
+pub fn verify_filter_batch_for_checkpoint(
+    checkpoint: &Checkpoint,
+    prev: Option<FilterHeader>,
+    filters: &[BlockFilter],
+) -> Result<FilterBatchBinding, CheckpointError> {
+    checkpoint.verify_proof()?;
+    let Some(fa) = checkpoint.anchor().filter_anchor() else {
+        return Ok(FilterBatchBinding::NoFilterAnchor);
+    };
+
+    if filters.is_empty() {
+        return Err(CheckpointError::Filter(FilterError::EmptyBatch));
+    }
+    if filters.len() > MAX_FILTERS_PER_BATCH {
+        return Err(CheckpointError::Filter(FilterError::TooManyFilters));
+    }
+    for pair in filters.windows(2) {
+        let prev_h = pair[0].height();
+        let next_h = pair[1].height();
+        if prev_h.checked_add(1) != Some(next_h) {
+            return Err(CheckpointError::Filter(FilterError::NonContiguousHeights {
+                prev: prev_h,
+                next: next_h,
+            }));
+        }
+    }
+
+    let (Some(first), Some(last)) = (filters.first(), filters.last()) else {
+        return Err(CheckpointError::Filter(FilterError::EmptyBatch));
+    };
+    let first_h = first.height();
+    let last_h = last.height();
+
+    if prev == Some(FilterHeader::GENESIS_PREV) && first_h != fa.first_height() {
+        return Err(CheckpointError::FilterAnchorFirstHeightMismatch {
+            anchor_first_height: fa.first_height(),
+            batch_first_height: first_h,
+        });
+    }
+
+    match classify_binding_range(checkpoint.anchor().height(), first_h, last_h) {
+        Some(CheckpointBindingKind::Included) => {
+            if first_h < fa.first_height() {
+                return Err(CheckpointError::FilterAnchorFirstHeightMismatch {
+                    anchor_first_height: fa.first_height(),
+                    batch_first_height: first_h,
+                });
+            }
+            if first_h == fa.first_height() {
+                if let Some(p) = prev {
+                    if p != FilterHeader::GENESIS_PREV {
+                        return Err(CheckpointError::InvalidFilterGenesisPrev);
+                    }
+                }
+                verify_filter_header_against_checkpoint(checkpoint, None, filters)
+                    .map(|end| FilterBatchBinding::Included { end })
+            } else {
+                match prev {
+                    Some(p) => {
+                        verify_filter_header_against_checkpoint(checkpoint, Some(p), filters)
+                            .map(|end| FilterBatchBinding::Included { end })
+                    }
+                    None => Ok(FilterBatchBinding::UncheckedWithoutPrev),
+                }
+            }
+        }
+        Some(CheckpointBindingKind::Extended) => {
+            if let Some(p) = prev {
+                if p != fa.filter_header() {
+                    return Err(CheckpointError::FilterHeaderMismatch {
+                        expected: fa.filter_header(),
+                        observed: p,
+                    });
+                }
+            }
+            verify_filter_header_against_checkpoint(checkpoint, None, filters)
+                .map(|end| FilterBatchBinding::Extended { end })
+        }
+        None => Ok(FilterBatchBinding::OutOfRange),
     }
 }

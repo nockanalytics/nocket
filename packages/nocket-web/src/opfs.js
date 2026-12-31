@@ -5,13 +5,26 @@
 // `{ mode: "memory" }` surfaced honestly as `storage: "memory"` on every status snapshot.
 
 import { filterCacheKey, isValidWatchInput, MAX_WATCH_INPUT_LEN } from "./filters.js";
-import { PackMoldError } from "./packs.js";
+import { HEX_64_RE, PackMoldError } from "./packs.js";
 
 const OPFS_DIR_NAME = "nocket-v1";
 const OPFS_FILE_NAME = "state.nks1";
 const OPFS_FILTERS_DIR_NAME = "filters";
 const OPFS_WATCHLIST_FILE_NAME = "watchlist.json";
 const MAX_MEMORY_FILTER_CACHE_BYTES = 32 * 1024 * 1024;
+
+function resolveNks1FileName(checkpointId) {
+  if (checkpointId === null || checkpointId === undefined) {
+    return OPFS_FILE_NAME;
+  }
+  if (typeof checkpointId !== "string" || !HEX_64_RE.test(checkpointId)) {
+    throw new PackMoldError(
+      "invalid_checkpoint",
+      "OPFS checkpointId must be a 64-character lowercase hex string"
+    );
+  }
+  return `state-${checkpointId}.nks1`;
+}
 
 function assertValidNks1Bytes(bytes, limits) {
   if (!(bytes instanceof Uint8Array)) {
@@ -55,13 +68,14 @@ export function createMemoryNks1Store(limits) {
 /**
  * Create a `SyncAccessHandle`-backed `NKS1` store over a directory handle (exported for unit tests).
  */
-export function createOpfsNks1Store(dirHandle, limits) {
+export function createOpfsNks1Store(dirHandle, limits, checkpointId = null) {
+  const fileName = resolveNks1FileName(checkpointId);
   return Object.freeze({
     mode: "opfs",
     async load() {
       let fileHandle;
       try {
-        fileHandle = await dirHandle.getFileHandle(OPFS_FILE_NAME, { create: false });
+        fileHandle = await dirHandle.getFileHandle(fileName, { create: false });
       } catch (err) {
         if (err && err.name === "NotFoundError") {
           return null;
@@ -96,7 +110,7 @@ export function createOpfsNks1Store(dirHandle, limits) {
 
     async save(bytes) {
       assertValidNks1Bytes(bytes, limits);
-      const fileHandle = await dirHandle.getFileHandle(OPFS_FILE_NAME, { create: true });
+      const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
       const handle = await fileHandle.createSyncAccessHandle();
       try {
         handle.truncate(0);
@@ -115,7 +129,7 @@ export function createOpfsNks1Store(dirHandle, limits) {
 
     async clear() {
       try {
-        await dirHandle.removeEntry(OPFS_FILE_NAME);
+        await dirHandle.removeEntry(fileName);
       } catch (err) {
         if (err && err.name === "NotFoundError") {
           return;
@@ -127,10 +141,16 @@ export function createOpfsNks1Store(dirHandle, limits) {
 }
 
 /**
- * Open OPFS `nocket-v1/state.nks1` using `createSyncAccessHandle` only, or degrade explicitly
- * to `{ mode: "memory" }` when OPFS or `createSyncAccessHandle` is unavailable (`TC-05`).
+ * Open OPFS `nocket-v1/state.nks1` (or `state-<checkpointId>.nks1` when pinned) using
+ * `createSyncAccessHandle` only, or degrade explicitly to `{ mode: "memory" }` when OPFS or
+ * `createSyncAccessHandle` is unavailable (`TC-05`, `SEC-03`).
  */
-export async function openNks1Store(limits, storageApi = globalThis.navigator?.storage) {
+export async function openNks1Store(
+  limits,
+  storageApi = globalThis.navigator?.storage,
+  checkpointId = null
+) {
+  const fileName = resolveNks1FileName(checkpointId);
   if (!storageApi || typeof storageApi.getDirectory !== "function") {
     return createMemoryNks1Store(limits);
   }
@@ -138,7 +158,7 @@ export async function openNks1Store(limits, storageApi = globalThis.navigator?.s
     const root = await storageApi.getDirectory();
     const dir = await root.getDirectoryHandle(OPFS_DIR_NAME, { create: true });
     // Probe `createSyncAccessHandle` support upfront so `storage: "opfs"` guarantees one write path.
-    const probeHandle = await dir.getFileHandle(OPFS_FILE_NAME, { create: true });
+    const probeHandle = await dir.getFileHandle(fileName, { create: true });
     if (typeof probeHandle.createSyncAccessHandle !== "function") {
       return createMemoryNks1Store(limits);
     }
@@ -147,12 +167,12 @@ export async function openNks1Store(limits, storageApi = globalThis.navigator?.s
     syncHandle.close();
     if (initialSize === 0) {
       try {
-        await dir.removeEntry(OPFS_FILE_NAME);
+        await dir.removeEntry(fileName);
       } catch {
         // Ignore cleanup failure on empty probe file.
       }
     }
-    return createOpfsNks1Store(dir, limits);
+    return createOpfsNks1Store(dir, limits, checkpointId);
   } catch {
     return createMemoryNks1Store(limits);
   }
