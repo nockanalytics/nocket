@@ -57,7 +57,7 @@ pub const MAX_CACHED_HEADERS: usize = 2_048;
 /// Maximum verified headers accepted in a single `NPK1` pack.
 pub const MAX_HEADERS_PER_PACK: usize = MAX_CACHED_HEADERS;
 /// Maximum raw transaction payload bytes accepted on `Event::StartBroadcast` (1 MiB).
-pub const MAX_RAW_TX_BYTES: usize = 1024 * 1024;
+pub use crate::rpc::MAX_RAW_TX_BYTES;
 /// Maximum `NPK1` proof-pack size accepted on `Event::ProofPack` and `NKS1` (4 MiB).
 pub const MAX_PROOF_PACK_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum raw jammed v1 page size accepted on `Event::VerifiedPage` and `NKS1` (4 MiB).

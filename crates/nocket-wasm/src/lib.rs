@@ -35,17 +35,34 @@ macro_rules! error_code_table {
 #[forbid(unsafe_code)]
 mod filters;
 #[forbid(unsafe_code)]
+mod grpc_web;
+#[forbid(unsafe_code)]
 mod vane;
+#[forbid(unsafe_code)]
+mod wallet_rpc;
+#[forbid(unsafe_code)]
+mod wallet_vane;
 
 pub use filters::{
     encode_get_block_details_request as vane_encode_get_block_details_request,
     encode_get_transaction_details_request as vane_encode_get_transaction_details_request,
     scanner_error_codes, unwrap_grpc_web_unary, ScannerError, ScannerOwnError, VaneFilterScanner,
-    MAX_CONCURRENT_TX_ROUNDS, MAX_GRPC_WEB_RESPONSE_BYTES, MAX_GRPC_WEB_TRAILERS_BYTES,
+    MAX_CONCURRENT_TX_ROUNDS,
+};
+pub use grpc_web::{
+    frame_grpc_web_data, GrpcWebError, MAX_GRPC_WEB_REQUEST_BYTES, MAX_GRPC_WEB_RESPONSE_BYTES,
+    MAX_GRPC_WEB_TRAILERS_BYTES,
 };
 pub use vane::{
     decode_checkpoint_json as vane_decode_checkpoint_json,
     kernel_limits_json as vane_kernel_limits_json, NocketVane, VaneError, VanePackPlan,
+};
+pub use wallet_rpc::{BalancePhase, RoundError, RoundOwnError, MAX_WALLET_HEIGHT_SKEW};
+pub use wallet_vane::{
+    encode_wallet_get_balance_by_first_name_request as vane_encode_wallet_get_balance_by_first_name_request,
+    vane_encode_transaction_accepted_request, vane_encode_wallet_send_transaction_request,
+    wallet_rpc_error_codes, EdgeValidationError, VaneBalanceRound, VaneBroadcastRound,
+    VaneTxAcceptedRound, WalletVaneError, RPC_ERROR_CODES,
 };
 
 /// Export authoritative kernel limits, `NKS1`/`NGF1`/`NKC1` magic, default policy, gRPC paths,
@@ -72,6 +89,39 @@ pub fn encode_get_block_details_request(height: u64) -> Vec<u8> {
 #[wasm_bindgen(js_name = encodeGetTransactionDetailsRequest)]
 pub fn encode_get_transaction_details_request(tx_id_b58: &str) -> Result<Vec<u8>, JsValue> {
     filters::encode_get_transaction_details_request(tx_id_b58)
+        .map_err(|err| JsValue::from_str(&err.to_json()))
+}
+
+/// Encode a canonical gRPC-Web framed `WalletGetBalanceRequest` selected by v1 note `first_name`.
+#[wasm_bindgen(js_name = encodeWalletGetBalanceByFirstNameRequest)]
+pub fn encode_wallet_get_balance_by_first_name_request(
+    first_name_b58: &str,
+    page_token: Option<String>,
+    page_limit: Option<u32>,
+) -> Result<Vec<u8>, JsValue> {
+    wallet_vane::encode_wallet_get_balance_by_first_name_request(
+        first_name_b58,
+        page_token.as_deref(),
+        page_limit,
+    )
+    .map_err(|err| JsValue::from_str(&err.to_json()))
+}
+
+/// Validate `raw_tx_proto_bytes` and encode a canonical gRPC-Web framed
+/// `WalletSendTransactionRequest` preserving `raw_tx_proto_bytes` verbatim in field 2.
+#[wasm_bindgen(js_name = encodeWalletSendTransactionRequest)]
+pub fn encode_wallet_send_transaction_request(
+    tx_id_b58: &str,
+    raw_tx_proto_bytes: &[u8],
+) -> Result<Vec<u8>, JsValue> {
+    wallet_vane::vane_encode_wallet_send_transaction_request(tx_id_b58, raw_tx_proto_bytes)
+        .map_err(|err| JsValue::from_str(&err.to_json()))
+}
+
+/// Encode a canonical gRPC-Web framed `TransactionAcceptedRequest`.
+#[wasm_bindgen(js_name = encodeTransactionAcceptedRequest)]
+pub fn encode_transaction_accepted_request(tx_id_b58: &str) -> Result<Vec<u8>, JsValue> {
+    wallet_vane::vane_encode_transaction_accepted_request(tx_id_b58)
         .map_err(|err| JsValue::from_str(&err.to_json()))
 }
 
@@ -414,5 +464,148 @@ impl NocketFilterScanner {
     #[wasm_bindgen(js_name = statusJson)]
     pub fn status_json(&self) -> String {
         self.inner.status_json()
+    }
+}
+
+/// Stateful multi-page cursor-pinned `k-of-n` quorum round for `WalletGetBalance`.
+#[wasm_bindgen]
+pub struct NocketBalanceRound {
+    inner: VaneBalanceRound,
+}
+
+#[wasm_bindgen]
+impl NocketBalanceRound {
+    #[wasm_bindgen(constructor)]
+    pub fn new(
+        expected_first_name_b58: &str,
+        required_k: u16,
+        upstream_count: u16,
+        max_height_skew: u64,
+    ) -> Result<Self, JsValue> {
+        VaneBalanceRound::new(
+            expected_first_name_b58,
+            required_k,
+            upstream_count,
+            max_height_skew,
+        )
+        .map(|inner| Self { inner })
+        .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = pushFrame)]
+    pub fn push_frame(
+        &mut self,
+        upstream_id: u16,
+        grpc_web_bytes: &[u8],
+        http_grpc_status_ok: bool,
+    ) -> Result<(), JsValue> {
+        self.inner
+            .push_frame(upstream_id, grpc_web_bytes, http_grpc_status_ok)
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = pushFailure)]
+    pub fn push_failure(&mut self, upstream_id: u16, is_timeout: bool) -> Result<(), JsValue> {
+        self.inner
+            .push_failure(upstream_id, is_timeout)
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = finalizePage)]
+    pub fn finalize_page(&mut self) -> Result<String, JsValue> {
+        self.inner
+            .finalize_page()
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = beginNextPage)]
+    pub fn begin_next_page(&mut self) -> Result<(), JsValue> {
+        self.inner
+            .begin_next_page()
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+}
+
+/// Stateful `k-of-n` broadcast round for `WalletSendTransaction`.
+#[wasm_bindgen]
+pub struct NocketBroadcastRound {
+    inner: VaneBroadcastRound,
+}
+
+#[wasm_bindgen]
+impl NocketBroadcastRound {
+    #[wasm_bindgen(constructor)]
+    pub fn new(required_k: u16, upstream_count: u16) -> Result<Self, JsValue> {
+        VaneBroadcastRound::new(required_k, upstream_count)
+            .map(|inner| Self { inner })
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = pushFrame)]
+    pub fn push_frame(
+        &mut self,
+        upstream_id: u16,
+        grpc_web_bytes: &[u8],
+        http_grpc_status_ok: bool,
+    ) -> Result<(), JsValue> {
+        self.inner
+            .push_frame(upstream_id, grpc_web_bytes, http_grpc_status_ok)
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = pushFailure)]
+    pub fn push_failure(&mut self, upstream_id: u16, is_timeout: bool) -> Result<(), JsValue> {
+        self.inner
+            .push_failure(upstream_id, is_timeout)
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = finalize)]
+    pub fn finalize(&mut self) -> Result<String, JsValue> {
+        self.inner
+            .finalize()
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+}
+
+/// Stateful `k-of-n` quorum round for `TransactionAccepted`.
+#[wasm_bindgen]
+pub struct NocketTxAcceptedRound {
+    inner: VaneTxAcceptedRound,
+}
+
+#[wasm_bindgen]
+impl NocketTxAcceptedRound {
+    #[wasm_bindgen(constructor)]
+    pub fn new(required_k: u16, upstream_count: u16) -> Result<Self, JsValue> {
+        VaneTxAcceptedRound::new(required_k, upstream_count)
+            .map(|inner| Self { inner })
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = pushFrame)]
+    pub fn push_frame(
+        &mut self,
+        upstream_id: u16,
+        grpc_web_bytes: &[u8],
+        http_grpc_status_ok: bool,
+    ) -> Result<(), JsValue> {
+        self.inner
+            .push_frame(upstream_id, grpc_web_bytes, http_grpc_status_ok)
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = pushFailure)]
+    pub fn push_failure(&mut self, upstream_id: u16, is_timeout: bool) -> Result<(), JsValue> {
+        self.inner
+            .push_failure(upstream_id, is_timeout)
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = finalize)]
+    pub fn finalize(&mut self) -> Result<String, JsValue> {
+        self.inner
+            .finalize()
+            .map_err(|err| JsValue::from_str(&err.to_json()))
     }
 }

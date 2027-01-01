@@ -59,6 +59,7 @@ const KERNEL_LIMIT_KEYS = new Set([
   "max_rpc_reply_bytes",
   "max_grpc_web_trailers_bytes",
   "max_grpc_web_response_bytes",
+  "max_grpc_web_request_bytes",
   "max_concurrent_tx_rounds",
   "max_txs_per_block",
   "max_upstreams",
@@ -66,6 +67,9 @@ const KERNEL_LIMIT_KEYS = new Set([
   "filter_genesis_prev_hex",
   "rpc_path_get_block_details",
   "rpc_path_get_transaction_details",
+  "rpc_path_wallet_get_balance",
+  "rpc_path_wallet_send_transaction",
+  "rpc_path_transaction_accepted",
   "scanner_error_codes",
   "nkc1_magic",
   "max_checkpoint_anchor_bytes",
@@ -74,6 +78,14 @@ const KERNEL_LIMIT_KEYS = new Set([
   "save_error_codes",
   "anchor_too_large_save_code",
   "tamper_reducer_error_codes",
+  "max_raw_tx_bytes",
+  "max_page_token_bytes",
+  "max_notes_per_page",
+  "max_wallet_balance_pages",
+  "max_wallet_balance_notes",
+  "max_wallet_height_skew",
+  "default_max_height_skew",
+  "wallet_rpc_error_codes",
 ]);
 const CHECKPOINT_KEYS = new Set([
   "schema_version",
@@ -223,6 +235,13 @@ function parseAsciiMagic4(raw, label) {
   return bytes;
 }
 
+function parseRpcPath(raw, label) {
+  if (typeof raw !== "string" || !raw.startsWith("/")) {
+    throw new PackMoldError("invalid_wasm_json", `${label} must start with /`);
+  }
+  return raw;
+}
+
 /**
  * Total mold over `nocket-wasm`'s `kernelLimitsJson()` export (`TC-02`, `TC-12`).
  * @param {string} rawJson
@@ -310,6 +329,11 @@ export function moldKernelLimits(rawJson) {
     "invalid_wasm_json",
     "max_grpc_web_response_bytes"
   );
+  const maxGrpcWebRequestBytes = parsePositiveSafeInt(
+    parsed.max_grpc_web_request_bytes,
+    "invalid_wasm_json",
+    "max_grpc_web_request_bytes"
+  );
   const maxConcurrentTxRounds = parsePositiveSafeInt(
     parsed.max_concurrent_tx_rounds,
     "invalid_wasm_json",
@@ -335,21 +359,26 @@ export function moldKernelLimits(rawJson) {
       "filter_genesis_prev_hex must be 64 lowercase hex chars"
     );
   }
-  if (
-    typeof parsed.rpc_path_get_block_details !== "string" ||
-    !parsed.rpc_path_get_block_details.startsWith("/")
-  ) {
-    throw new PackMoldError("invalid_wasm_json", "rpc_path_get_block_details must start with /");
-  }
-  if (
-    typeof parsed.rpc_path_get_transaction_details !== "string" ||
-    !parsed.rpc_path_get_transaction_details.startsWith("/")
-  ) {
-    throw new PackMoldError(
-      "invalid_wasm_json",
-      "rpc_path_get_transaction_details must start with /"
-    );
-  }
+  const rpcPathGetBlockDetails = parseRpcPath(
+    parsed.rpc_path_get_block_details,
+    "rpc_path_get_block_details"
+  );
+  const rpcPathGetTransactionDetails = parseRpcPath(
+    parsed.rpc_path_get_transaction_details,
+    "rpc_path_get_transaction_details"
+  );
+  const rpcPathWalletGetBalance = parseRpcPath(
+    parsed.rpc_path_wallet_get_balance,
+    "rpc_path_wallet_get_balance"
+  );
+  const rpcPathWalletSendTransaction = parseRpcPath(
+    parsed.rpc_path_wallet_send_transaction,
+    "rpc_path_wallet_send_transaction"
+  );
+  const rpcPathTransactionAccepted = parseRpcPath(
+    parsed.rpc_path_transaction_accepted,
+    "rpc_path_transaction_accepted"
+  );
   const scannerErrorCodes = parseCodeSet(parsed.scanner_error_codes, "scanner_error_codes");
   const nkc1MagicBytes = parseAsciiMagic4(parsed.nkc1_magic, "nkc1_magic");
   for (let i = 0; i < NKC1_MAGIC_BYTES.length; i += 1) {
@@ -399,6 +428,51 @@ export function moldKernelLimits(rawJson) {
       );
     }
   }
+  const maxRawTxBytes = parsePositiveSafeInt(
+    parsed.max_raw_tx_bytes,
+    "invalid_wasm_json",
+    "max_raw_tx_bytes"
+  );
+  const maxPageTokenBytes = parsePositiveSafeInt(
+    parsed.max_page_token_bytes,
+    "invalid_wasm_json",
+    "max_page_token_bytes"
+  );
+  const maxNotesPerPage = parsePositiveSafeInt(
+    parsed.max_notes_per_page,
+    "invalid_wasm_json",
+    "max_notes_per_page"
+  );
+  const maxWalletBalancePages = parsePositiveSafeInt(
+    parsed.max_wallet_balance_pages,
+    "invalid_wasm_json",
+    "max_wallet_balance_pages"
+  );
+  const maxWalletBalanceNotes = parsePositiveSafeInt(
+    parsed.max_wallet_balance_notes,
+    "invalid_wasm_json",
+    "max_wallet_balance_notes"
+  );
+  const maxWalletHeightSkew = parsePositiveSafeInt(
+    parsed.max_wallet_height_skew,
+    "invalid_wasm_json",
+    "max_wallet_height_skew"
+  );
+  const defaultMaxHeightSkew = parseSafeNonNegInt(
+    parsed.default_max_height_skew,
+    "invalid_wasm_json",
+    "default_max_height_skew"
+  );
+  if (defaultMaxHeightSkew > maxWalletHeightSkew) {
+    throw new PackMoldError(
+      "invalid_wasm_json",
+      "default_max_height_skew exceeds max_wallet_height_skew"
+    );
+  }
+  const walletRpcErrorCodes = parseCodeSet(
+    parsed.wallet_rpc_error_codes,
+    "wallet_rpc_error_codes"
+  );
 
   return Object.freeze({
     maxProofPackBytes,
@@ -418,14 +492,18 @@ export function moldKernelLimits(rawJson) {
     maxRpcReplyBytes,
     maxGrpcWebTrailersBytes,
     maxGrpcWebResponseBytes,
+    maxGrpcWebRequestBytes,
     maxConcurrentTxRounds,
     maxTxsPerBlock,
     maxUpstreams,
     ngf1Magic: parsed.ngf1_magic,
     ngf1MagicBytes,
     filterGenesisPrevHex: parsed.filter_genesis_prev_hex,
-    rpcPathGetBlockDetails: parsed.rpc_path_get_block_details,
-    rpcPathGetTransactionDetails: parsed.rpc_path_get_transaction_details,
+    rpcPathGetBlockDetails,
+    rpcPathGetTransactionDetails,
+    rpcPathWalletGetBalance,
+    rpcPathWalletSendTransaction,
+    rpcPathTransactionAccepted,
     scannerErrorCodes,
     nkc1Magic: parsed.nkc1_magic,
     nkc1MagicBytes,
@@ -435,6 +513,14 @@ export function moldKernelLimits(rawJson) {
     saveErrorCodes,
     anchorTooLargeSaveCode: parsed.anchor_too_large_save_code,
     tamperReducerErrorCodes,
+    maxRawTxBytes,
+    maxPageTokenBytes,
+    maxNotesPerPage,
+    maxWalletBalancePages,
+    maxWalletBalanceNotes,
+    maxWalletHeightSkew,
+    defaultMaxHeightSkew,
+    walletRpcErrorCodes,
   });
 }
 

@@ -57,6 +57,7 @@ const SAMPLE_LIMITS = moldKernelLimits(
     max_rpc_reply_bytes: 4 * 1024 * 1024,
     max_grpc_web_trailers_bytes: 8192,
     max_grpc_web_response_bytes: 4 * 1024 * 1024 + 10 + 8192,
+    max_grpc_web_request_bytes: 1024 * 1024 + 1024,
     max_concurrent_tx_rounds: 4,
     max_txs_per_block: 10000,
     max_upstreams: 32,
@@ -65,6 +66,10 @@ const SAMPLE_LIMITS = moldKernelLimits(
     rpc_path_get_block_details: "/nockchain.public.v2.NockchainBlockService/GetBlockDetails",
     rpc_path_get_transaction_details:
       "/nockchain.public.v2.NockchainBlockService/GetTransactionDetails",
+    rpc_path_wallet_get_balance: "/nockchain.public.v2.NockchainService/WalletGetBalance",
+    rpc_path_wallet_send_transaction:
+      "/nockchain.public.v2.NockchainService/WalletSendTransaction",
+    rpc_path_transaction_accepted: "/nockchain.public.v2.NockchainService/TransactionAccepted",
     scanner_error_codes: [
       "block_id_mismatch",
       "divergence",
@@ -81,6 +86,14 @@ const SAMPLE_LIMITS = moldKernelLimits(
       "header_conflict_with_verified_cache",
       "checkpoint_conflict",
     ],
+    max_raw_tx_bytes: 1024 * 1024,
+    max_page_token_bytes: 1024,
+    max_notes_per_page: 2000,
+    max_wallet_balance_pages: 64,
+    max_wallet_balance_notes: 20000,
+    max_wallet_height_skew: 64,
+    default_max_height_skew: 2,
+    wallet_rpc_error_codes: ["divergence", "incomparable_pagination"],
   })
 );
 

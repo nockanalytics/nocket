@@ -34,10 +34,10 @@ pub const MIN_RPC_TIMEOUT_SECS: u64 = 1;
 pub const MAX_RPC_TIMEOUT_SECS: u64 = 120;
 /// Default number of retries on transient `HeightSkew` across independent upstreams.
 pub const DEFAULT_MAX_SKEW_RETRIES: usize = 3;
-/// Maximum balance pages fetched in one CLI `balance` command.
-pub const MAX_CLI_BALANCE_PAGES: usize = 64;
 /// Maximum cumulative notes accumulated in one CLI `balance` command.
-pub const MAX_CLI_BALANCE_NOTES: usize = 20_000;
+pub use nocket_core::rpc::MAX_BALANCE_NOTES as MAX_CLI_BALANCE_NOTES;
+/// Maximum balance pages fetched in one CLI `balance` command.
+pub use nocket_core::rpc::MAX_BALANCE_PAGES as MAX_CLI_BALANCE_PAGES;
 /// Number of recent blocks requested by `status`.
 pub const STATUS_BLOCKS_LIMIT: u32 = 5;
 /// Default loopback bind address for `nocket serve`.

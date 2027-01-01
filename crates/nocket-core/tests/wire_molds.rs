@@ -2,10 +2,13 @@
 //! `prost` and decode strictly through `nocket_core::rpc::decode_rpc_reply`.
 
 use nocket_core::rpc::{
-    decode_rpc_reply, BlockDetailsReply, CoinbaseSplit, MoldError, NotePayload, OperatorRpcError,
-    RpcErrorCode, RpcKind, RpcReply, SchnorrPubkey, TimeLockIntent, TxDetailsPayload, TxLookup,
-    MAX_BIGNUM_TEXT_BYTES, MAX_ERROR_TEXT_BYTES, MAX_NOTES_PER_PAGE, MAX_PAGE_MSG_BYTES,
-    MAX_RPC_REPLY_BYTES, MAX_WIRE_FIELDS,
+    decode_rpc_reply, encode_note_v2_proto, encode_transaction_accepted_request,
+    encode_wallet_get_balance_request, encode_wallet_send_transaction_request, BlockDetailsReply,
+    CoinbaseSplit, Identity, LegacyLock, MoldError, Note, NoteDataEntry, NoteName, NotePayload,
+    NoteSource, OperatorRpcError, RpcErrorCode, RpcKind, RpcReply, SchnorrPubkey, TimeLockIntent,
+    TimeLockRangeAbsolute, TxDetailsPayload, TxLookup, MAX_BIGNUM_TEXT_BYTES, MAX_ERROR_TEXT_BYTES,
+    MAX_NOTES_PER_PAGE, MAX_NOTE_DATA_BLOB_BYTES, MAX_PAGE_MSG_BYTES, MAX_PAGE_TOKEN_BYTES,
+    MAX_RAW_TX_BYTES, MAX_RPC_REPLY_BYTES, MAX_WIRE_FIELDS,
 };
 use nocket_core::{BigNum, Digest, Target, Work};
 use nocket_proto::common::{v1 as pb_v1, v2 as pb_v2};
@@ -1040,5 +1043,487 @@ fn timelock_absolute_and_relative_requires_both_halves_like_upstream() {
         Err(MoldError::MissingField(
             "note.timelock.absolute_and_relative.relative"
         ))
+    );
+}
+
+fn minimal_valid_raw_tx(tx_id: Digest) -> pb_v2::RawTransaction {
+    pb_v2::RawTransaction {
+        version: Some(pb_v1::NoteVersion { value: 1 }),
+        id: Some(pb_hash(tx_id)),
+        spends: vec![pb_v2::SpendEntry {
+            name: Some(pb_name(mk_digest(30), mk_digest(31))),
+            spend: Some(pb_v2::Spend {
+                spend_kind: Some(pb_v2::spend::SpendKind::Witness(pb_v2::WitnessSpend {
+                    witness: Some(pb_v2::Witness {
+                        lock_merkle_proof: None,
+                        pkh_signature: None,
+                        hax: Vec::new(),
+                    }),
+                    seeds: Vec::new(),
+                    fee: Some(pb_v1::Nicks { value: 1_000 }),
+                })),
+            }),
+        }],
+    }
+}
+
+fn push_test_varint(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        let mut b = (value & 0x7f) as u8;
+        value >>= 7;
+        if value != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if value == 0 {
+            break;
+        }
+    }
+}
+
+#[test]
+fn encode_wallet_get_balance_request_roundtrips_and_enforces_bounds() {
+    let first = mk_digest(70);
+    let encoded = match encode_wallet_get_balance_request(
+        Identity::FirstName(first),
+        250,
+        "cursor-abc",
+        65_536,
+    ) {
+        Ok(b) => b,
+        Err(e) => panic!("valid balance request failed: {e}"),
+    };
+    let decoded = match pb_pub::WalletGetBalanceRequest::decode(encoded.as_slice()) {
+        Ok(r) => r,
+        Err(e) => panic!("decode failed: {e}"),
+    };
+    assert_eq!(
+        decoded.selector,
+        Some(pb_pub::wallet_get_balance_request::Selector::FirstName(
+            pb_v1::Base58Hash {
+                hash: first.to_base58(),
+            }
+        ))
+    );
+    assert_eq!(
+        decoded.page,
+        Some(pb_v1::PageRequest {
+            client_page_items_limit: 250,
+            page_token: "cursor-abc".into(),
+            max_bytes: 65_536,
+        })
+    );
+
+    // Invalid belt on LegacyPubkey refused before encoding.
+    let bad_pk = SchnorrPubkey {
+        x: [GOLDILOCKS_P, 1, 2, 3, 4, 5],
+        y: [1, 2, 3, 4, 5, 6],
+    };
+    assert_eq!(
+        encode_wallet_get_balance_request(Identity::LegacyPubkey(bad_pk), 0, "", 0),
+        Err(MoldError::BeltOutOfField(GOLDILOCKS_P))
+    );
+
+    // Oversized page token refused.
+    let over_tok = "x".repeat(MAX_PAGE_TOKEN_BYTES + 1);
+    assert_eq!(
+        encode_wallet_get_balance_request(Identity::FirstName(first), 0, &over_tok, 0),
+        Err(MoldError::FieldTooLarge("page.page_token"))
+    );
+
+    // Oversized page_limit refused.
+    assert_eq!(
+        encode_wallet_get_balance_request(
+            Identity::FirstName(first),
+            (MAX_NOTES_PER_PAGE + 1) as u32,
+            "",
+            0
+        ),
+        Err(MoldError::InvalidField("page.client_page_items_limit"))
+    );
+}
+
+#[test]
+fn encode_wallet_send_transaction_preserves_raw_bytes_verbatim() {
+    let tx_id = mk_digest(80);
+    let mut raw_tx_bytes = minimal_valid_raw_tx(tx_id).encode_to_vec();
+    // Append an unknown field (field 31, wire type 2 => tag 0xfa 0x01, len 6, b"future").
+    raw_tx_bytes.extend_from_slice(&[0xfa, 0x01, 0x06]);
+    raw_tx_bytes.extend_from_slice(b"future");
+
+    let encoded = match encode_wallet_send_transaction_request(tx_id, &raw_tx_bytes) {
+        Ok(b) => b,
+        Err(e) => panic!("valid send_tx request failed: {e}"),
+    };
+
+    // Inspect raw request wire bytes directly (never prost-decoding RawTransaction):
+    // field 1 = 0x0a + len + pb_hash(tx_id), field 2 = 0x12 + varint(raw_tx_bytes.len()) + verbatim slice.
+    let expected_tx_id = pb_hash(tx_id).encode_to_vec();
+    let mut expected = Vec::new();
+    expected.push(0x0a);
+    push_test_varint(&mut expected, expected_tx_id.len() as u64);
+    expected.extend_from_slice(&expected_tx_id);
+    expected.push(0x12);
+    push_test_varint(&mut expected, raw_tx_bytes.len() as u64);
+    expected.extend_from_slice(&raw_tx_bytes);
+    assert_eq!(encoded, expected);
+}
+
+#[test]
+fn encode_wallet_send_transaction_refuses_smuggling_and_amplification() {
+    let tx_id = mk_digest(90);
+    let evil_id = mk_digest(91);
+
+    // 1. Empty raw_tx.
+    assert_eq!(
+        encode_wallet_send_transaction_request(tx_id, &[]),
+        Err(MoldError::MissingField("raw_tx"))
+    );
+
+    // 2. Oversized raw_tx (> MAX_RAW_TX_BYTES).
+    let oversized = vec![0u8; MAX_RAW_TX_BYTES + 1];
+    assert_eq!(
+        encode_wallet_send_transaction_request(tx_id, &oversized),
+        Err(MoldError::PayloadTooLarge)
+    );
+
+    // 3. Duplicate RawTransaction.id (first evil, second valid -> merge smuggling).
+    let mut dup_id_bytes = Vec::new();
+    let evil_id_enc = pb_hash(evil_id).encode_to_vec();
+    dup_id_bytes.push(0x12); // field 2 (id)
+    push_test_varint(&mut dup_id_bytes, evil_id_enc.len() as u64);
+    dup_id_bytes.extend_from_slice(&evil_id_enc);
+    dup_id_bytes.extend_from_slice(&minimal_valid_raw_tx(tx_id).encode_to_vec());
+    assert_eq!(
+        encode_wallet_send_transaction_request(tx_id, &dup_id_bytes),
+        Err(MoldError::DuplicateEntry("raw_tx.id"))
+    );
+
+    // 4. Unknown field inside RawTransaction.id (Hash).
+    let mut id_with_unknown = pb_hash(tx_id).encode_to_vec();
+    id_with_unknown.extend_from_slice(&[0x30, 0x01]); // field 6, varint 1
+    let ver_bytes = pb_v1::NoteVersion { value: 1 }.encode_to_vec();
+    let spend_bytes = minimal_valid_raw_tx(tx_id).spends[0].encode_to_vec();
+    let mut bad_id_tx = Vec::new();
+    bad_id_tx.push(0x0a);
+    push_test_varint(&mut bad_id_tx, ver_bytes.len() as u64);
+    bad_id_tx.extend_from_slice(&ver_bytes);
+    bad_id_tx.push(0x12);
+    push_test_varint(&mut bad_id_tx, id_with_unknown.len() as u64);
+    bad_id_tx.extend_from_slice(&id_with_unknown);
+    bad_id_tx.push(0x1a);
+    push_test_varint(&mut bad_id_tx, spend_bytes.len() as u64);
+    bad_id_tx.extend_from_slice(&spend_bytes);
+    assert_eq!(
+        encode_wallet_send_transaction_request(tx_id, &bad_id_tx),
+        Err(MoldError::InvalidField("raw_tx.id"))
+    );
+
+    // 5. Invalid version (99).
+    let mut bad_ver = minimal_valid_raw_tx(tx_id);
+    bad_ver.version = Some(pb_v1::NoteVersion { value: 99 });
+    assert_eq!(
+        encode_wallet_send_transaction_request(tx_id, &bad_ver.encode_to_vec()),
+        Err(MoldError::InvalidField("raw_tx.version"))
+    );
+
+    // 6. Empty spends.
+    let mut no_spends = minimal_valid_raw_tx(tx_id);
+    no_spends.spends.clear();
+    assert_eq!(
+        encode_wallet_send_transaction_request(tx_id, &no_spends.encode_to_vec()),
+        Err(MoldError::MissingField("raw_tx.spends"))
+    );
+
+    // 7. Mismatched outer tx_id vs raw_tx.id.
+    assert_eq!(
+        encode_wallet_send_transaction_request(
+            evil_id,
+            &minimal_valid_raw_tx(tx_id).encode_to_vec()
+        ),
+        Err(MoldError::InconsistentField("raw_tx.id"))
+    );
+
+    // 8. Nested-spends > MAX_WIRE_FIELDS amplification well under MAX_RAW_TX_BYTES.
+    // Each 2-byte SpendEntry (`0x1a 0x00`) counts as 1 field, so pack > MAX_WIRE_FIELDS into
+    // nested Seed / NoteData / SpendEntry frames under 1 MiB.
+    let mut amp = Vec::with_capacity(800_000);
+    // 100 SpendEntries, each wrapping a WitnessSpend containing 4000 empty 2-byte Seeds:
+    // 400_000+ wire fields in ~801 KiB (< 1 MiB MAX_RAW_TX_BYTES).
+    let mut ws = Vec::with_capacity(8_000);
+    for _ in 0..4_000 {
+        ws.extend_from_slice(&[0x12, 0x00]); // WitnessSpend.seeds (field 2, empty Seed)
+    }
+    let mut spend = Vec::with_capacity(ws.len() + 4);
+    spend.push(0x12); // Spend.witness (field 2)
+    push_test_varint(&mut spend, ws.len() as u64);
+    spend.extend_from_slice(&ws);
+    let mut spend_entry = Vec::with_capacity(spend.len() + 4);
+    spend_entry.push(0x12); // SpendEntry.spend (field 2)
+    push_test_varint(&mut spend_entry, spend.len() as u64);
+    spend_entry.extend_from_slice(&spend);
+    for _ in 0..100 {
+        amp.push(0x1a); // RawTransaction.spends (field 3)
+        push_test_varint(&mut amp, spend_entry.len() as u64);
+        amp.extend_from_slice(&spend_entry);
+    }
+    assert!(amp.len() < MAX_RAW_TX_BYTES);
+    const {
+        assert!(400_000 > MAX_WIRE_FIELDS);
+    }
+    assert_eq!(
+        encode_wallet_send_transaction_request(tx_id, &amp),
+        Err(MoldError::TooManyEntries("wire_fields"))
+    );
+
+    // 9. Proto2 group wire types (3 / 4) refused.
+    let mut group_tx = minimal_valid_raw_tx(tx_id).encode_to_vec();
+    group_tx.extend_from_slice(&[0x23, 0x24]); // field 4 start-group (3), end-group (4)
+    assert_eq!(
+        encode_wallet_send_transaction_request(tx_id, &group_tx),
+        Err(MoldError::WireDecode)
+    );
+}
+
+#[test]
+fn encode_transaction_accepted_request_matches_independent_raw_wire_bytes() {
+    let tx_id = mk_digest(95);
+    let b58 = tx_id.to_base58();
+    let encoded = encode_transaction_accepted_request(tx_id);
+
+    // Independent wire encoding:
+    // outer: field 1 (Base58Hash tx_id) = tag 0x0a + len(inner) + inner
+    // inner: field 1 (string hash) = tag 0x0a + len(b58) + b58.as_bytes()
+    let mut inner = Vec::with_capacity(2 + b58.len());
+    inner.push(0x0a);
+    push_test_varint(&mut inner, b58.len() as u64);
+    inner.extend_from_slice(b58.as_bytes());
+    let mut expected = Vec::with_capacity(2 + inner.len());
+    expected.push(0x0a);
+    push_test_varint(&mut expected, inner.len() as u64);
+    expected.extend_from_slice(&inner);
+    assert_eq!(encoded, expected);
+}
+
+#[test]
+fn encode_note_v2_proto_validates_invariants_and_encodes_v0_and_v1() {
+    let first = mk_digest(101);
+    let last = mk_digest(102);
+
+    // Valid V1 note -> exact pb_v2::Note struct.
+    let v1_note = Note {
+        origin_page: 55,
+        name: NoteName { first, last },
+        assets: 123_456,
+        payload: NotePayload::V1 {
+            note_data: vec![
+                NoteDataEntry {
+                    key: "alpha".into(),
+                    blob: vec![0x01, 0x02],
+                },
+                NoteDataEntry {
+                    key: "beta".into(),
+                    blob: vec![0xfb, 0xff],
+                },
+            ],
+        },
+    };
+    let v1_bytes = match encode_note_v2_proto(&v1_note) {
+        Ok(b) => b,
+        Err(e) => panic!("valid v1 note encode failed: {e}"),
+    };
+    let v1_pb = match pb_v2::Note::decode(v1_bytes.as_slice()) {
+        Ok(n) => n,
+        Err(e) => panic!("decode v1 note failed: {e}"),
+    };
+    assert_eq!(
+        v1_pb,
+        pb_v2::Note {
+            note_version: Some(pb_v2::note::NoteVersion::V1(pb_v2::NoteV1 {
+                version: Some(pb_v1::NoteVersion { value: 1 }),
+                origin_page: Some(pb_v1::BlockHeight { value: 55 }),
+                name: Some(pb_name(first, last)),
+                note_data: Some(pb_v2::NoteData {
+                    entries: vec![
+                        pb_v2::NoteDataEntry {
+                            key: "alpha".into(),
+                            blob: vec![0x01, 0x02],
+                        },
+                        pb_v2::NoteDataEntry {
+                            key: "beta".into(),
+                            blob: vec![0xfb, 0xff],
+                        },
+                    ],
+                }),
+                assets: Some(pb_v1::Nicks { value: 123_456 }),
+            })),
+        }
+    );
+
+    // Valid V0 note -> exact pb_v2::Note struct.
+    let mut pks = vec![mk_pubkey(1), mk_pubkey(2)];
+    pks.sort();
+    let v0_note = Note {
+        origin_page: 12,
+        name: NoteName { first, last },
+        assets: 777,
+        payload: NotePayload::V0 {
+            lock: LegacyLock {
+                keys_required: 1,
+                schnorr_pubkeys: pks.clone(),
+            },
+            source: NoteSource {
+                hash: mk_digest(103),
+                coinbase: true,
+            },
+            timelock: Some(TimeLockIntent::Absolute(TimeLockRangeAbsolute {
+                min: Some(100),
+                max: None,
+            })),
+        },
+    };
+    let v0_bytes = match encode_note_v2_proto(&v0_note) {
+        Ok(b) => b,
+        Err(e) => panic!("valid v0 note encode failed: {e}"),
+    };
+    let v0_pb = match pb_v2::Note::decode(v0_bytes.as_slice()) {
+        Ok(n) => n,
+        Err(e) => panic!("decode v0 note failed: {e}"),
+    };
+    assert_eq!(
+        v0_pb,
+        pb_v2::Note {
+            note_version: Some(pb_v2::note::NoteVersion::Legacy(pb_v1::Note {
+                origin_page: Some(pb_v1::BlockHeight { value: 12 }),
+                timelock: Some(pb_v1::TimeLockIntent {
+                    value: Some(pb_v1::time_lock_intent::Value::Absolute(
+                        pb_v1::TimeLockRangeAbsolute {
+                            min: Some(pb_v1::BlockHeight { value: 100 }),
+                            max: None,
+                        }
+                    )),
+                }),
+                name: Some(pb_name(first, last)),
+                lock: Some(pb_v1::Lock {
+                    keys_required: 1,
+                    schnorr_pubkeys: vec![pb_pubkey(pks[0]), pb_pubkey(pks[1])],
+                }),
+                source: Some(pb_v1::Source {
+                    hash: Some(pb_hash(mk_digest(103))),
+                    coinbase: true,
+                }),
+                assets: Some(pb_v1::Nicks { value: 777 }),
+                version: Some(pb_v1::NoteVersion { value: 0 }),
+            })),
+        }
+    );
+
+    // Refuses out-of-field pubkey belt.
+    let bad_belt_note = Note {
+        origin_page: 1,
+        name: NoteName { first, last },
+        assets: 1,
+        payload: NotePayload::V0 {
+            lock: LegacyLock {
+                keys_required: 1,
+                schnorr_pubkeys: vec![SchnorrPubkey {
+                    x: [GOLDILOCKS_P, 0, 0, 0, 0, 0],
+                    y: [0; 6],
+                }],
+            },
+            source: NoteSource {
+                hash: mk_digest(104),
+                coinbase: false,
+            },
+            timelock: None,
+        },
+    };
+    assert_eq!(
+        encode_note_v2_proto(&bad_belt_note),
+        Err(MoldError::BeltOutOfField(GOLDILOCKS_P))
+    );
+
+    // Refuses keys_required == 0.
+    let zero_k_note = Note {
+        origin_page: 1,
+        name: NoteName { first, last },
+        assets: 1,
+        payload: NotePayload::V0 {
+            lock: LegacyLock {
+                keys_required: 0,
+                schnorr_pubkeys: vec![pks[0]],
+            },
+            source: NoteSource {
+                hash: mk_digest(104),
+                coinbase: false,
+            },
+            timelock: None,
+        },
+    };
+    assert_eq!(
+        encode_note_v2_proto(&zero_k_note),
+        Err(MoldError::InvalidField("note.v0.lock.keys_required"))
+    );
+
+    // Refuses unsorted V0 pubkeys.
+    let unsorted_v0 = Note {
+        origin_page: 1,
+        name: NoteName { first, last },
+        assets: 1,
+        payload: NotePayload::V0 {
+            lock: LegacyLock {
+                keys_required: 1,
+                schnorr_pubkeys: vec![pks[1], pks[0]],
+            },
+            source: NoteSource {
+                hash: mk_digest(104),
+                coinbase: false,
+            },
+            timelock: None,
+        },
+    };
+    assert_eq!(
+        encode_note_v2_proto(&unsorted_v0),
+        Err(MoldError::InvalidField("note.v0.lock.schnorr_pubkeys"))
+    );
+
+    // Refuses duplicate V1 note_data keys.
+    let dup_v1 = Note {
+        origin_page: 1,
+        name: NoteName { first, last },
+        assets: 1,
+        payload: NotePayload::V1 {
+            note_data: vec![
+                NoteDataEntry {
+                    key: "dup".into(),
+                    blob: vec![1],
+                },
+                NoteDataEntry {
+                    key: "dup".into(),
+                    blob: vec![2],
+                },
+            ],
+        },
+    };
+    assert_eq!(
+        encode_note_v2_proto(&dup_v1),
+        Err(MoldError::DuplicateEntry("note.v1.note_data.key"))
+    );
+
+    // Refuses oversized V1 note_data blob.
+    let big_blob_v1 = Note {
+        origin_page: 1,
+        name: NoteName { first, last },
+        assets: 1,
+        payload: NotePayload::V1 {
+            note_data: vec![NoteDataEntry {
+                key: "big".into(),
+                blob: vec![0u8; MAX_NOTE_DATA_BLOB_BYTES + 1],
+            }],
+        },
+    };
+    assert_eq!(
+        encode_note_v2_proto(&big_blob_v1),
+        Err(MoldError::FieldTooLarge("note_data.blob"))
     );
 }
