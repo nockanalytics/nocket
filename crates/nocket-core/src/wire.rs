@@ -14,14 +14,14 @@ use prost::Message as _;
 
 use crate::rpc::{
     BalanceReply, BalanceSnapshot, BlockDetails, BlockDetailsReply, BlockSummary, BlocksReply,
-    BlocksSnapshot, CoinbaseSplit, LegacyLock, MoldError, Note, NoteDataEntry, NoteName,
+    BlocksSnapshot, CoinbaseSplit, Identity, LegacyLock, MoldError, Note, NoteDataEntry, NoteName,
     NotePayload, NoteSource, OperatorRpcError, RpcErrorCode, RpcKind, RpcReply, SchnorrPubkey,
     TimeLockIntent, TimeLockRangeAbsolute, TimeLockRangeRelative, TxBlockRef, TxDetails,
     TxDetailsPayload, TxInputV0, TxInputV1, TxLookup, TxOutput, MAX_BIGNUM_TEXT_BYTES,
     MAX_BLOCKS_PER_PAGE, MAX_COINBASE_ENTRIES, MAX_ERROR_TEXT_BYTES, MAX_LOCK_PUBKEYS,
     MAX_LOCK_SUMMARY_BYTES, MAX_NOTES_PER_PAGE, MAX_NOTE_DATA_BLOB_BYTES,
     MAX_NOTE_DATA_ENTRIES_PER_NOTE, MAX_NOTE_DATA_KEY_BYTES, MAX_NOTE_TEXT_BYTES,
-    MAX_PAGE_MSG_BYTES, MAX_PAGE_TOKEN_BYTES, MAX_RPC_REPLY_BYTES,
+    MAX_PAGE_MSG_BYTES, MAX_PAGE_TOKEN_BYTES, MAX_RAW_TX_BYTES, MAX_RPC_REPLY_BYTES,
     MAX_TOTAL_NOTE_DATA_BYTES_PER_PAGE, MAX_TOTAL_NOTE_DATA_ENTRIES_PER_PAGE,
     MAX_TOTAL_TX_IDS_PER_BLOCKS_PAGE, MAX_TXS_PER_BLOCK, MAX_TX_IO, MAX_WIRE_DEPTH,
     MAX_WIRE_FIELDS,
@@ -64,6 +64,27 @@ enum ProtoFrame {
     TransactionDetails,
     TransactionInput,
     TransactionOutput,
+    RawTransaction,
+    SpendEntry,
+    Spend,
+    LegacySpend,
+    WitnessSpend,
+    Signature,
+    SignatureEntry,
+    SchnorrSignature,
+    EightBelt,
+    Seed,
+    Witness,
+    HaxPreimage,
+    PkhSignature,
+    PkhSignatureEntry,
+    LockMerkleProof,
+    SpendCondition,
+    LockPrimitive,
+    PkhLock,
+    LockTim,
+    HaxLock,
+    MerkleProof,
     LeafMessage,
 }
 
@@ -165,6 +186,48 @@ fn submessage_frame(frame: ProtoFrame, field_num: u64) -> Option<ProtoFrame> {
         (ProtoFrame::TransactionDetails, 11) => Some(ProtoFrame::TransactionOutput),
         (ProtoFrame::TransactionInput, 2) => Some(ProtoFrame::LeafMessage),
         (ProtoFrame::TransactionOutput, 2) => Some(ProtoFrame::LeafMessage),
+
+        (ProtoFrame::RawTransaction, 1) => Some(ProtoFrame::LeafMessage),
+        (ProtoFrame::RawTransaction, 2) => Some(ProtoFrame::Hash),
+        (ProtoFrame::RawTransaction, 3) => Some(ProtoFrame::SpendEntry),
+        (ProtoFrame::SpendEntry, 1) => Some(ProtoFrame::Name),
+        (ProtoFrame::SpendEntry, 2) => Some(ProtoFrame::Spend),
+        (ProtoFrame::Spend, 1) => Some(ProtoFrame::LegacySpend),
+        (ProtoFrame::Spend, 2) => Some(ProtoFrame::WitnessSpend),
+        (ProtoFrame::LegacySpend, 1) => Some(ProtoFrame::Signature),
+        (ProtoFrame::LegacySpend, 2) => Some(ProtoFrame::Seed),
+        (ProtoFrame::LegacySpend, 3) => Some(ProtoFrame::LeafMessage),
+        (ProtoFrame::WitnessSpend, 1) => Some(ProtoFrame::Witness),
+        (ProtoFrame::WitnessSpend, 2) => Some(ProtoFrame::Seed),
+        (ProtoFrame::WitnessSpend, 3) => Some(ProtoFrame::LeafMessage),
+        (ProtoFrame::Signature, 1) => Some(ProtoFrame::SignatureEntry),
+        (ProtoFrame::SignatureEntry, 1) => Some(ProtoFrame::SchnorrPubkey),
+        (ProtoFrame::SignatureEntry, 2) => Some(ProtoFrame::SchnorrSignature),
+        (ProtoFrame::SchnorrSignature, 1 | 2) => Some(ProtoFrame::EightBelt),
+        (ProtoFrame::EightBelt, 1..=8) => Some(ProtoFrame::LeafMessage),
+        (ProtoFrame::Seed, 1) => Some(ProtoFrame::Source),
+        (ProtoFrame::Seed, 2 | 5) => Some(ProtoFrame::Hash),
+        (ProtoFrame::Seed, 3) => Some(ProtoFrame::NoteData),
+        (ProtoFrame::Seed, 4) => Some(ProtoFrame::LeafMessage),
+        (ProtoFrame::Witness, 1) => Some(ProtoFrame::LockMerkleProof),
+        (ProtoFrame::Witness, 2) => Some(ProtoFrame::PkhSignature),
+        (ProtoFrame::Witness, 3) => Some(ProtoFrame::HaxPreimage),
+        (ProtoFrame::HaxPreimage, 1) => Some(ProtoFrame::Hash),
+        (ProtoFrame::PkhSignature, 1) => Some(ProtoFrame::PkhSignatureEntry),
+        (ProtoFrame::PkhSignatureEntry, 1) => Some(ProtoFrame::Hash),
+        (ProtoFrame::PkhSignatureEntry, 2) => Some(ProtoFrame::SchnorrPubkey),
+        (ProtoFrame::PkhSignatureEntry, 3) => Some(ProtoFrame::SchnorrSignature),
+        (ProtoFrame::LockMerkleProof, 1) => Some(ProtoFrame::SpendCondition),
+        (ProtoFrame::LockMerkleProof, 3) => Some(ProtoFrame::MerkleProof),
+        (ProtoFrame::SpendCondition, 1) => Some(ProtoFrame::LockPrimitive),
+        (ProtoFrame::LockPrimitive, 1) => Some(ProtoFrame::PkhLock),
+        (ProtoFrame::LockPrimitive, 2) => Some(ProtoFrame::LockTim),
+        (ProtoFrame::LockPrimitive, 3) => Some(ProtoFrame::HaxLock),
+        (ProtoFrame::LockPrimitive, 4) => Some(ProtoFrame::LeafMessage),
+        (ProtoFrame::PkhLock, 2) => Some(ProtoFrame::Hash),
+        (ProtoFrame::LockTim, 1 | 2) => Some(ProtoFrame::TimeLockRange),
+        (ProtoFrame::HaxLock, 1) => Some(ProtoFrame::Hash),
+        (ProtoFrame::MerkleProof, 1 | 2) => Some(ProtoFrame::Hash),
 
         _ => None,
     }
@@ -1049,4 +1112,418 @@ fn mold_tx_details(d: pb_pub::TransactionDetails) -> Result<TxDetails, MoldError
         outputs,
         payload,
     })
+}
+
+fn encode_hash_pb(d: Digest) -> pb_v1::Hash {
+    let b = d.belts();
+    pb_v1::Hash {
+        belt_1: Some(pb_v1::Belt { value: b[0] }),
+        belt_2: Some(pb_v1::Belt { value: b[1] }),
+        belt_3: Some(pb_v1::Belt { value: b[2] }),
+        belt_4: Some(pb_v1::Belt { value: b[3] }),
+        belt_5: Some(pb_v1::Belt { value: b[4] }),
+    }
+}
+
+fn encode_six_belt_pb(belts: [u64; 6]) -> pb_v1::SixBelt {
+    pb_v1::SixBelt {
+        belt_1: Some(pb_v1::Belt { value: belts[0] }),
+        belt_2: Some(pb_v1::Belt { value: belts[1] }),
+        belt_3: Some(pb_v1::Belt { value: belts[2] }),
+        belt_4: Some(pb_v1::Belt { value: belts[3] }),
+        belt_5: Some(pb_v1::Belt { value: belts[4] }),
+        belt_6: Some(pb_v1::Belt { value: belts[5] }),
+    }
+}
+
+fn encode_name_pb(name: NoteName) -> pb_v1::Name {
+    pb_v1::Name {
+        first: Some(encode_hash_pb(name.first)),
+        last: Some(encode_hash_pb(name.last)),
+    }
+}
+
+fn encode_timelock_abs_pb(t: TimeLockRangeAbsolute) -> pb_v1::TimeLockRangeAbsolute {
+    pb_v1::TimeLockRangeAbsolute {
+        min: t.min.map(|value| pb_v1::BlockHeight { value }),
+        max: t.max.map(|value| pb_v1::BlockHeight { value }),
+    }
+}
+
+fn encode_timelock_rel_pb(t: TimeLockRangeRelative) -> pb_v1::TimeLockRangeRelative {
+    pb_v1::TimeLockRangeRelative {
+        min: t.min.map(|value| pb_v1::BlockHeightDelta { value }),
+        max: t.max.map(|value| pb_v1::BlockHeightDelta { value }),
+    }
+}
+
+fn encode_timelock_intent_pb(intent: TimeLockIntent) -> pb_v1::TimeLockIntent {
+    let value = match intent {
+        TimeLockIntent::Absolute(a) => {
+            pb_v1::time_lock_intent::Value::Absolute(encode_timelock_abs_pb(a))
+        }
+        TimeLockIntent::Relative(r) => {
+            pb_v1::time_lock_intent::Value::Relative(encode_timelock_rel_pb(r))
+        }
+        TimeLockIntent::AbsoluteAndRelative { absolute, relative } => {
+            pb_v1::time_lock_intent::Value::AbsoluteAndRelative(
+                pb_v1::TimeLockRangeAbsoluteAndRelative {
+                    absolute: Some(encode_timelock_abs_pb(absolute)),
+                    relative: Some(encode_timelock_rel_pb(relative)),
+                },
+            )
+        }
+        TimeLockIntent::Neither => {
+            pb_v1::time_lock_intent::Value::Neither(pb_v1::TimeLockRangeNeither {})
+        }
+    };
+    pb_v1::TimeLockIntent { value: Some(value) }
+}
+
+fn validate_strict_single_varint_wrapper(
+    bytes: &[u8],
+    field: &'static str,
+) -> Result<(), MoldError> {
+    let mut pos = 0usize;
+    let end = bytes.len();
+    let mut seen_value = false;
+    while pos < end {
+        let tag = read_varint(bytes, &mut pos, end)?;
+        let field_num = tag >> 3;
+        let wire_type = (tag & 0x07) as u8;
+        if field_num != 1 || wire_type != 0 {
+            return Err(MoldError::InvalidField(field));
+        }
+        if seen_value {
+            return Err(MoldError::DuplicateEntry(field));
+        }
+        seen_value = true;
+        let _ = read_varint(bytes, &mut pos, end)?;
+    }
+    Ok(())
+}
+
+fn validate_strict_hash_wire(bytes: &[u8], field: &'static str) -> Result<(), MoldError> {
+    let mut pos = 0usize;
+    let end = bytes.len();
+    let mut seen = [false; 5];
+    while pos < end {
+        let tag = read_varint(bytes, &mut pos, end)?;
+        let field_num = tag >> 3;
+        let wire_type = (tag & 0x07) as u8;
+        if !(1..=5).contains(&field_num) || wire_type != 2 {
+            return Err(MoldError::InvalidField(field));
+        }
+        let idx = (field_num - 1) as usize;
+        if seen[idx] {
+            return Err(MoldError::DuplicateEntry(field));
+        }
+        seen[idx] = true;
+        let raw_len = read_varint(bytes, &mut pos, end)?;
+        let len = usize::try_from(raw_len).map_err(|_| MoldError::WireDecode)?;
+        let child_end = pos
+            .checked_add(len)
+            .filter(|&p| p <= end)
+            .ok_or(MoldError::WireDecode)?;
+        validate_strict_single_varint_wrapper(&bytes[pos..child_end], field)?;
+        pos = child_end;
+    }
+    if !seen.iter().all(|&s| s) {
+        return Err(MoldError::MissingField(field));
+    }
+    Ok(())
+}
+
+/// Anti-smuggling top-level `RawTransaction` wire validator (`SEC-02`):
+/// requires `version` (field 1) and `id` (field 2) to appear exactly once each with strict
+/// wire types and zero unknown/duplicate fields inside `id` (`Hash` / `Belt`) or `version`,
+/// preventing protobuf merge-semantics smuggling while preserving forward-compatible unknown
+/// top-level fields verbatim.
+fn validate_raw_tx_wire(bytes: &[u8]) -> Result<(), MoldError> {
+    let mut pos = 0usize;
+    let end = bytes.len();
+    let mut version_count = 0usize;
+    let mut id_count = 0usize;
+
+    while pos < end {
+        let tag = read_varint(bytes, &mut pos, end)?;
+        let field_num = tag >> 3;
+        let wire_type = (tag & 0x07) as u8;
+        if field_num == 0 {
+            return Err(MoldError::WireDecode);
+        }
+
+        match (field_num, wire_type) {
+            (1, 2) => {
+                version_count += 1;
+                if version_count > 1 {
+                    return Err(MoldError::DuplicateEntry("raw_tx.version"));
+                }
+                let raw_len = read_varint(bytes, &mut pos, end)?;
+                let len = usize::try_from(raw_len).map_err(|_| MoldError::WireDecode)?;
+                let child_end = pos
+                    .checked_add(len)
+                    .filter(|&p| p <= end)
+                    .ok_or(MoldError::WireDecode)?;
+                validate_strict_single_varint_wrapper(&bytes[pos..child_end], "raw_tx.version")?;
+                pos = child_end;
+            }
+            (1, _) => return Err(MoldError::WireDecode),
+            (2, 2) => {
+                id_count += 1;
+                if id_count > 1 {
+                    return Err(MoldError::DuplicateEntry("raw_tx.id"));
+                }
+                let raw_len = read_varint(bytes, &mut pos, end)?;
+                let len = usize::try_from(raw_len).map_err(|_| MoldError::WireDecode)?;
+                let child_end = pos
+                    .checked_add(len)
+                    .filter(|&p| p <= end)
+                    .ok_or(MoldError::WireDecode)?;
+                validate_strict_hash_wire(&bytes[pos..child_end], "raw_tx.id")?;
+                pos = child_end;
+            }
+            (2, _) => return Err(MoldError::WireDecode),
+            (3, 2) => {
+                let raw_len = read_varint(bytes, &mut pos, end)?;
+                let len = usize::try_from(raw_len).map_err(|_| MoldError::WireDecode)?;
+                pos = pos
+                    .checked_add(len)
+                    .filter(|&p| p <= end)
+                    .ok_or(MoldError::WireDecode)?;
+            }
+            (3, _) => return Err(MoldError::WireDecode),
+            (_, 0) => {
+                let _ = read_varint(bytes, &mut pos, end)?;
+            }
+            (_, 1) => {
+                pos = pos
+                    .checked_add(8)
+                    .filter(|&p| p <= end)
+                    .ok_or(MoldError::WireDecode)?;
+            }
+            (_, 5) => {
+                pos = pos
+                    .checked_add(4)
+                    .filter(|&p| p <= end)
+                    .ok_or(MoldError::WireDecode)?;
+            }
+            (_, 2) => {
+                let raw_len = read_varint(bytes, &mut pos, end)?;
+                let len = usize::try_from(raw_len).map_err(|_| MoldError::WireDecode)?;
+                pos = pos
+                    .checked_add(len)
+                    .filter(|&p| p <= end)
+                    .ok_or(MoldError::WireDecode)?;
+            }
+            _ => return Err(MoldError::WireDecode),
+        }
+    }
+
+    if version_count != 1 {
+        return Err(MoldError::MissingField("raw_tx.version"));
+    }
+    if id_count != 1 {
+        return Err(MoldError::MissingField("raw_tx.id"));
+    }
+    Ok(())
+}
+
+pub(crate) fn encode_wallet_get_balance_request(
+    selector: Identity,
+    page_limit: u32,
+    page_token: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, MoldError> {
+    selector.validate()?;
+    if page_token.len() > MAX_PAGE_TOKEN_BYTES {
+        return Err(MoldError::FieldTooLarge("page.page_token"));
+    }
+    if usize::try_from(page_limit).map_or(true, |n| n > MAX_NOTES_PER_PAGE) {
+        return Err(MoldError::InvalidField("page.client_page_items_limit"));
+    }
+    let pb_selector = match selector {
+        Identity::FirstName(digest) => {
+            pb_pub::wallet_get_balance_request::Selector::FirstName(pb_v1::Base58Hash {
+                hash: digest.to_base58(),
+            })
+        }
+        Identity::LegacyPubkey(pk) => {
+            pb_pub::wallet_get_balance_request::Selector::Address(pb_v1::Base58Pubkey {
+                key: pk.to_base58(),
+            })
+        }
+    };
+    let req = pb_pub::WalletGetBalanceRequest {
+        selector: Some(pb_selector),
+        page: Some(pb_v1::PageRequest {
+            client_page_items_limit: page_limit,
+            page_token: String::from(page_token),
+            max_bytes,
+        }),
+    };
+    Ok(req.encode_to_vec())
+}
+
+pub(crate) fn encode_wallet_send_transaction_request(
+    tx_id: Digest,
+    raw_tx_bytes: &[u8],
+) -> Result<Vec<u8>, MoldError> {
+    if raw_tx_bytes.is_empty() {
+        return Err(MoldError::MissingField("raw_tx"));
+    }
+    if raw_tx_bytes.len() > MAX_RAW_TX_BYTES {
+        return Err(MoldError::PayloadTooLarge);
+    }
+    prescan_wire(ProtoFrame::RawTransaction, raw_tx_bytes)?;
+    validate_raw_tx_wire(raw_tx_bytes)?;
+
+    let raw_tx = pb_v2::RawTransaction::decode(raw_tx_bytes).map_err(|_| MoldError::WireDecode)?;
+    let version = raw_tx
+        .version
+        .ok_or(MoldError::MissingField("raw_tx.version"))?
+        .value;
+    if version > 1 {
+        return Err(MoldError::InvalidField("raw_tx.version"));
+    }
+    if raw_tx.spends.is_empty() {
+        return Err(MoldError::MissingField("raw_tx.spends"));
+    }
+    if raw_tx.spends.len() > MAX_TX_IO {
+        return Err(MoldError::TooManyEntries("raw_tx.spends"));
+    }
+    let decoded_id = mold_hash(raw_tx.id, "raw_tx.id")?;
+    if decoded_id != tx_id {
+        return Err(MoldError::InconsistentField("raw_tx.id"));
+    }
+
+    let tx_id_bytes = encode_hash_pb(tx_id).encode_to_vec();
+    let mut out = Vec::with_capacity(1 + 10 + tx_id_bytes.len() + 1 + 10 + raw_tx_bytes.len());
+    // Field 1 (`common.v1.Hash tx_id = 1`), wire type 2 (length-delimited).
+    out.push(0x0a);
+    prost::encoding::encode_varint(tx_id_bytes.len() as u64, &mut out);
+    out.extend_from_slice(&tx_id_bytes);
+    // Field 2 (`common.v2.RawTransaction raw_tx = 2`), wire type 2 (verbatim, zero clone).
+    out.push(0x12);
+    prost::encoding::encode_varint(raw_tx_bytes.len() as u64, &mut out);
+    out.extend_from_slice(raw_tx_bytes);
+    Ok(out)
+}
+
+pub(crate) fn encode_transaction_accepted_request(tx_id: Digest) -> Vec<u8> {
+    let req = pb_pub::TransactionAcceptedRequest {
+        tx_id: Some(pb_v1::Base58Hash {
+            hash: tx_id.to_base58(),
+        }),
+    };
+    req.encode_to_vec()
+}
+
+pub(crate) fn encode_note_v2_proto(note: &Note) -> Result<Vec<u8>, MoldError> {
+    let note_version = match &note.payload {
+        NotePayload::V0 {
+            lock,
+            source,
+            timelock,
+        } => {
+            if lock.schnorr_pubkeys.len() > MAX_LOCK_PUBKEYS {
+                return Err(MoldError::TooManyEntries("note.v0.lock.schnorr_pubkeys"));
+            }
+            let req = usize::try_from(lock.keys_required)
+                .map_err(|_| MoldError::InvalidField("note.v0.lock.keys_required"))?;
+            if lock.keys_required == 0 || req > lock.schnorr_pubkeys.len() {
+                return Err(MoldError::InvalidField("note.v0.lock.keys_required"));
+            }
+            let mut pb_pubkeys = Vec::with_capacity(lock.schnorr_pubkeys.len());
+            let mut prev_pk: Option<SchnorrPubkey> = None;
+            for &pk in &lock.schnorr_pubkeys {
+                let validated = SchnorrPubkey::from_belts(pk.x, pk.y)?;
+                if let Some(prev) = prev_pk {
+                    if prev == validated {
+                        return Err(MoldError::DuplicateEntry("note.v0.lock.schnorr_pubkeys"));
+                    }
+                    if prev > validated {
+                        return Err(MoldError::InvalidField("note.v0.lock.schnorr_pubkeys"));
+                    }
+                }
+                prev_pk = Some(validated);
+                pb_pubkeys.push(pb_v1::SchnorrPubkey {
+                    value: Some(pb_v1::CheetahPoint {
+                        x: Some(encode_six_belt_pb(validated.x)),
+                        y: Some(encode_six_belt_pb(validated.y)),
+                        inf: false,
+                    }),
+                });
+            }
+            pb_v2::note::NoteVersion::Legacy(pb_v1::Note {
+                origin_page: Some(pb_v1::BlockHeight {
+                    value: note.origin_page,
+                }),
+                timelock: timelock.map(encode_timelock_intent_pb),
+                name: Some(encode_name_pb(note.name)),
+                lock: Some(pb_v1::Lock {
+                    keys_required: lock.keys_required,
+                    schnorr_pubkeys: pb_pubkeys,
+                }),
+                source: Some(pb_v1::Source {
+                    hash: Some(encode_hash_pb(source.hash)),
+                    coinbase: source.coinbase,
+                }),
+                assets: Some(pb_v1::Nicks { value: note.assets }),
+                version: Some(pb_v1::NoteVersion { value: 0 }),
+            })
+        }
+        NotePayload::V1 { note_data } => {
+            if note_data.len() > MAX_NOTE_DATA_ENTRIES_PER_NOTE {
+                return Err(MoldError::TooManyEntries("note.v1.note_data.entries"));
+            }
+            let mut pb_entries = Vec::with_capacity(note_data.len());
+            let mut total_bytes = 0usize;
+            let mut prev_key: Option<&str> = None;
+            for entry in note_data {
+                if entry.key.len() > MAX_NOTE_DATA_KEY_BYTES {
+                    return Err(MoldError::FieldTooLarge("note_data.key"));
+                }
+                if entry.blob.len() > MAX_NOTE_DATA_BLOB_BYTES {
+                    return Err(MoldError::FieldTooLarge("note_data.blob"));
+                }
+                total_bytes = total_bytes
+                    .checked_add(entry.key.len())
+                    .and_then(|n| n.checked_add(entry.blob.len()))
+                    .ok_or(MoldError::FieldTooLarge("balance.note_data.bytes"))?;
+                if total_bytes > MAX_TOTAL_NOTE_DATA_BYTES_PER_PAGE {
+                    return Err(MoldError::FieldTooLarge("balance.note_data.bytes"));
+                }
+                if let Some(prev) = prev_key {
+                    if prev == entry.key.as_str() {
+                        return Err(MoldError::DuplicateEntry("note.v1.note_data.key"));
+                    }
+                    if prev > entry.key.as_str() {
+                        return Err(MoldError::InvalidField("note.v1.note_data.key"));
+                    }
+                }
+                prev_key = Some(entry.key.as_str());
+                pb_entries.push(pb_v2::NoteDataEntry {
+                    key: entry.key.clone(),
+                    blob: entry.blob.clone(),
+                });
+            }
+            pb_v2::note::NoteVersion::V1(pb_v2::NoteV1 {
+                version: Some(pb_v1::NoteVersion { value: 1 }),
+                origin_page: Some(pb_v1::BlockHeight {
+                    value: note.origin_page,
+                }),
+                name: Some(encode_name_pb(note.name)),
+                note_data: Some(pb_v2::NoteData {
+                    entries: pb_entries,
+                }),
+                assets: Some(pb_v1::Nicks { value: note.assets }),
+            })
+        }
+    };
+
+    let pb_note = pb_v2::Note {
+        note_version: Some(note_version),
+    };
+    Ok(pb_note.encode_to_vec())
 }

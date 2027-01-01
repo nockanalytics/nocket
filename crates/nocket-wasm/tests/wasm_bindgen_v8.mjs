@@ -10,6 +10,7 @@ import { createRequire } from "node:module";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { gzipSync } from "node:zlib";
+import { moldKernelLimits } from "../../../packages/nocket-web/src/packs.js";
 
 const pkgDir = process.argv[2];
 const packsDir = process.argv[3];
@@ -25,8 +26,14 @@ const {
   decodeCheckpointJson,
   encodeGetBlockDetailsRequest,
   encodeGetTransactionDetailsRequest,
+  encodeTransactionAcceptedRequest,
+  encodeWalletGetBalanceByFirstNameRequest,
+  encodeWalletSendTransactionRequest,
   kernelLimitsJson,
+  NocketBalanceRound,
+  NocketBroadcastRound,
   NocketFilterScanner,
+  NocketTxAcceptedRound,
   NocketWasm,
 } = require(path.resolve(pkgDir, "nocket_wasm.js"));
 
@@ -467,6 +474,137 @@ vane.free();
   assert.equal(reloadedWarm.verifiedHeaderCount(), 2);
   reloadedWarm.free();
   warmPinned.free();
+}
+
+// 12. Wallet RPC & Quorum Bindings (PR 1): moldKernelLimits, request encoders, multi-page
+//     NocketBalanceRound with JSON-special note_data + canonical proto_note_b64, NocketBroadcastRound,
+//     and NocketTxAcceptedRound in real Node V8 WASM.
+{
+  const moldedLimits = moldKernelLimits(kernelLimitsJson());
+  assert.equal(
+    moldedLimits.rpcPathWalletGetBalance,
+    "/nockchain.public.v2.NockchainService/WalletGetBalance"
+  );
+  assert.equal(
+    moldedLimits.rpcPathWalletSendTransaction,
+    "/nockchain.public.v2.NockchainService/WalletSendTransaction"
+  );
+  assert.equal(
+    moldedLimits.rpcPathTransactionAccepted,
+    "/nockchain.public.v2.NockchainService/TransactionAccepted"
+  );
+  assert.equal(moldedLimits.maxRawTxBytes, 1048576);
+  assert.equal(moldedLimits.maxPageTokenBytes, 1024);
+  assert.equal(moldedLimits.maxNotesPerPage, 2000);
+  assert.equal(moldedLimits.maxWalletBalancePages, 64);
+  assert.equal(moldedLimits.maxWalletBalanceNotes, 20000);
+  assert.equal(moldedLimits.maxWalletHeightSkew, 64);
+  assert.equal(moldedLimits.defaultMaxHeightSkew, 2);
+  assert.ok(moldedLimits.walletRpcErrorCodes.has("incomparable_pagination"));
+  assert.ok(moldedLimits.walletRpcErrorCodes.has("snapshot_cursor_mismatch"));
+  assert.ok(moldedLimits.walletRpcErrorCodes.has("propagation_skew"));
+
+  const walletMeta = JSON.parse(
+    readFileSync(path.resolve(packsDir, "wallet_rpc_meta.json"), "utf8")
+  );
+  const balP1U0 = readFileSync(path.resolve(packsDir, "wallet_balance_p1_u0.bin"));
+  const balP1U1 = readFileSync(path.resolve(packsDir, "wallet_balance_p1_u1.bin"));
+  const balP2 = readFileSync(path.resolve(packsDir, "wallet_balance_p2.bin"));
+  const sendAck = readFileSync(path.resolve(packsDir, "wallet_send_ack.bin"));
+  const sendPokeFailed = readFileSync(path.resolve(packsDir, "wallet_send_poke_failed.bin"));
+  const txAccTrue = readFileSync(path.resolve(packsDir, "wallet_tx_accepted_true.bin"));
+  const txAccFalse = readFileSync(path.resolve(packsDir, "wallet_tx_accepted_false.bin"));
+  const rawTxV1 = readFileSync(path.resolve(packsDir, "wallet_raw_tx_v1.bin"));
+
+  // Request encoders
+  const balReq = encodeWalletGetBalanceByFirstNameRequest(walletMeta.first_name, undefined, 50);
+  assert.equal(balReq[0], 0x00);
+  assert.ok(balReq.length > 5);
+  assertThrowsJsonCode(
+    () => encodeWalletGetBalanceByFirstNameRequest(walletMeta.first_name, undefined, 2001),
+    "page_limit_too_large",
+    "balance request page_limit > MAX_NOTES_PER_PAGE"
+  );
+
+  const sendReq = encodeWalletSendTransactionRequest(walletMeta.tx_id, rawTxV1);
+  assert.equal(sendReq[0], 0x00);
+  assert.ok(sendReq.length > 5 + rawTxV1.length);
+
+  const accReq = encodeTransactionAcceptedRequest(walletMeta.tx_id);
+  assert.equal(accReq[0], 0x00);
+  assert.ok(accReq.length > 5);
+
+  // 2-of-2 multi-page NocketBalanceRound with distinctive JSON-special note_data & u64::MAX.
+  const balRound = new NocketBalanceRound(walletMeta.first_name, 2, 2, 2n);
+  assertThrowsJsonCode(
+    () => balRound.beginNextPage(),
+    "page_not_finalized",
+    "beginNextPage before finalizePage"
+  );
+  balRound.pushFrame(0, balP1U0, false);
+  assertThrowsJsonCode(
+    () => balRound.finalizePage(),
+    "round_incomplete",
+    "finalizePage before upstream 1 reports"
+  );
+  balRound.pushFrame(1, balP1U1, false);
+  const p1 = JSON.parse(balRound.finalizePage());
+  assert.equal(p1.height, "18446744073709551615");
+  assert.equal(p1.block_id, walletMeta.block_id);
+  assert.deepEqual(p1.agreeing, [0, 1]);
+  assert.equal(p1.has_more, true);
+  assert.deepEqual(p1.next_page_tokens, { 0: 'tok"0', 1: "tok\\1" });
+  assert.equal(p1.notes.length, 1);
+  assert.deepEqual(p1.notes[0], {
+    version: 1,
+    origin_page: "18446744073709551615",
+    name_first: walletMeta.first_name,
+    name_last: walletMeta.last_p1,
+    assets: "18446744073709551615",
+    note_data: [{ key: 'a"b\\c\n\u0000', blob_b64: "+/8=" }],
+    proto_note_b64: walletMeta.canonical_p1_proto_note_b64,
+  });
+
+  balRound.beginNextPage();
+  balRound.pushFrame(0, balP2, false);
+  balRound.pushFrame(1, balP2, false);
+  const p2 = JSON.parse(balRound.finalizePage());
+  assert.equal(p2.has_more, false);
+  assert.deepEqual(p2.next_page_tokens, {});
+  assert.equal(p2.notes.length, 1);
+  assert.equal(p2.notes[0].name_last, walletMeta.last_p2);
+  assert.equal(p2.notes[0].assets, "65536");
+  assertThrowsJsonCode(
+    () => balRound.beginNextPage(),
+    "no_more_pages",
+    "beginNextPage after has_more=false"
+  );
+  balRound.free();
+
+  // 1-of-2 NocketBroadcastRound asserting quorum_met=false and operator_code="poke_failed".
+  const bcast = new NocketBroadcastRound(2, 2);
+  bcast.pushFrame(0, sendAck, false);
+  bcast.pushFrame(1, sendPokeFailed, false);
+  const bcastRes = JSON.parse(bcast.finalize());
+  assert.deepEqual(bcastRes, {
+    required_k: 2,
+    accepted_count: 1,
+    quorum_met: false,
+    accepted: [0],
+    failed: [{ upstream_id: 1, reason: "operator_error", operator_code: "poke_failed" }],
+  });
+  bcast.free();
+
+  // NocketTxAcceptedRound split -> propagation_skew.
+  const accRound = new NocketTxAcceptedRound(2, 2);
+  accRound.pushFrame(0, txAccTrue, false);
+  accRound.pushFrame(1, txAccFalse, false);
+  assertThrowsJsonCode(
+    () => accRound.finalize(),
+    "propagation_skew",
+    "txAccepted split true/false"
+  );
+  accRound.free();
 }
 
 const elapsedMs = performance.now() - t0;

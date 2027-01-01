@@ -30,25 +30,22 @@ use nocket_core::quorum::{
 };
 use nocket_core::rpc::{
     decode_rpc_reply, BlockDetails, BlockDetailsReply, Identity, MoldError, RpcKind, RpcReply,
-    SchnorrPubkey, TxDetails, TxLookup, MAX_RPC_REPLY_BYTES,
+    SchnorrPubkey, TxDetails, TxLookup,
 };
 use nocket_core::{Digest, Header};
 
+use crate::grpc_web::{
+    frame_grpc_web_data, grpc_web_error_code, grpc_web_error_to_upstream_failure,
+    unwrap_grpc_web_unary as grpc_web_unwrap_unary, write_varint, GrpcWebError,
+    GRPC_WEB_ERROR_CODES,
+};
 use crate::vane::{
-    checkpoint_error_code, kofn_error_code, CHECKPOINT_ERROR_CODES, KOFN_ERROR_CODES,
+    checkpoint_error_code, dedup_codes, kofn_error_code, mold_error_code, CHECKPOINT_ERROR_CODES,
+    KOFN_ERROR_CODES, MOLD_ERROR_CODES,
 };
 
-/// Maximum uncompressed gRPC-Web trailers frame size (`0x80` frame, 8 KiB).
-pub const MAX_GRPC_WEB_TRAILERS_BYTES: usize = 8_192;
-/// Maximum total gRPC-Web unary response payload bytes (`data header(5) + data + trailer header(5) + trailers`).
-pub const MAX_GRPC_WEB_RESPONSE_BYTES: usize =
-    MAX_RPC_REPLY_BYTES + 5 + 5 + MAX_GRPC_WEB_TRAILERS_BYTES;
 /// Maximum concurrent in-flight transaction reply slots held in [`ActiveHitRound`].
 pub const MAX_CONCURRENT_TX_ROUNDS: usize = 4;
-
-const GRPC_WEB_DATA_FLAG: u8 = 0x00;
-const GRPC_WEB_TRAILERS_FLAG: u8 = 0x80;
-const GRPC_WEB_COMPRESSED_MASK: u8 = 0x01;
 
 /// Scanner-owned error variants (exhaustive via `error_code_table!`).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -78,11 +75,6 @@ pub enum ScannerOwnError {
     NoPendingBatch,
     ScanContinuityMismatch,
     TipMismatch,
-    GrpcWebFrameTooLarge,
-    GrpcWebMalformedFrame,
-    GrpcWebUnsupportedCompression,
-    GrpcWebMissingStatus,
-    GrpcWebErrorStatus,
 }
 
 /// Closed fail-closed error enum for [`VaneFilterScanner`] and gRPC-Web request/response framing.
@@ -93,6 +85,7 @@ pub enum ScannerError {
     Ledger(LedgerError),
     Mold(MoldError),
     Checkpoint(CheckpointError),
+    GrpcWeb(GrpcWebError),
     Own(ScannerOwnError),
 }
 
@@ -136,22 +129,6 @@ error_code_table!(LEDGER_ERROR_CODES, ledger_error_code, LedgerError => {
     LedgerError::ArithmeticOverflow => "arithmetic_overflow",
 });
 
-error_code_table!(MOLD_ERROR_CODES, mold_error_code, MoldError => {
-    MoldError::PayloadTooLarge => "rpc_payload_too_large",
-    MoldError::WireDecode => "wire_decode",
-    MoldError::MissingField(_) => "missing_field",
-    MoldError::InvalidField(_) => "invalid_field",
-    MoldError::FieldTooLarge(_) => "field_too_large",
-    MoldError::InvalidEnumValue(_, _) => "invalid_enum_value",
-    MoldError::InvalidBase58Hash(_) => "invalid_base58_hash",
-    MoldError::InvalidBase58Pubkey(_) => "invalid_base58_pubkey",
-    MoldError::BeltOutOfField(_) => "belt_out_of_field",
-    MoldError::NonCanonicalBigNum => "non_canonical_bignum",
-    MoldError::InconsistentField(_) => "inconsistent_field",
-    MoldError::DuplicateEntry(_) => "duplicate_entry",
-    MoldError::TooManyEntries(_) => "too_many_entries",
-});
-
 error_code_table!(SCANNER_OWN_ERROR_CODES, scanner_own_error_code, ScannerOwnError => {
     ScannerOwnError::InvalidBase58Digest => "invalid_base58_digest",
     ScannerOwnError::NoActiveHitRound => "no_active_hit_round",
@@ -178,33 +155,20 @@ error_code_table!(SCANNER_OWN_ERROR_CODES, scanner_own_error_code, ScannerOwnErr
     ScannerOwnError::NoPendingBatch => "no_pending_batch",
     ScannerOwnError::ScanContinuityMismatch => "scan_continuity_mismatch",
     ScannerOwnError::TipMismatch => "tip_mismatch",
-    ScannerOwnError::GrpcWebFrameTooLarge => "grpc_web_frame_too_large",
-    ScannerOwnError::GrpcWebMalformedFrame => "grpc_web_malformed_frame",
-    ScannerOwnError::GrpcWebUnsupportedCompression => "grpc_web_unsupported_compression",
-    ScannerOwnError::GrpcWebMissingStatus => "grpc_web_missing_status",
-    ScannerOwnError::GrpcWebErrorStatus => "grpc_web_error_status",
 });
 
 /// Derive the deduplicated catalog of every leaf code emitted by [`ScannerError::code`]
-/// directly from the 6 compile-time-exhaustive `error_code_table!` tables.
+/// directly from the 7 compile-time-exhaustive `error_code_table!` tables.
 pub fn scanner_error_codes() -> Vec<&'static str> {
-    let tables: [&[&'static str]; 6] = [
+    dedup_codes(&[
         KOFN_ERROR_CODES,
         FILTER_ERROR_CODES,
         LEDGER_ERROR_CODES,
         MOLD_ERROR_CODES,
         CHECKPOINT_ERROR_CODES,
+        GRPC_WEB_ERROR_CODES,
         SCANNER_OWN_ERROR_CODES,
-    ];
-    let mut out = Vec::new();
-    for table in tables {
-        for &code in table {
-            if !out.contains(&code) {
-                out.push(code);
-            }
-        }
-    }
-    out
+    ])
 }
 
 impl ScannerError {
@@ -215,6 +179,7 @@ impl ScannerError {
             Self::Ledger(err) => ledger_error_code(err),
             Self::Mold(err) => mold_error_code(err),
             Self::Checkpoint(err) => checkpoint_error_code(err),
+            Self::GrpcWeb(err) => grpc_web_error_code(err),
             Self::Own(err) => scanner_own_error_code(err),
         }
     }
@@ -239,30 +204,6 @@ fn map_quorum_outcome<T>(outcome: QuorumOutcome<T>) -> Result<T, ScannerError> {
     }
 }
 
-fn write_varint(out: &mut Vec<u8>, mut value: u64) {
-    loop {
-        let mut byte = (value & 0x7f) as u8;
-        value >>= 7;
-        if value != 0 {
-            byte |= 0x80;
-        }
-        out.push(byte);
-        if value == 0 {
-            break;
-        }
-    }
-}
-
-fn frame_grpc_web_data(proto: &[u8]) -> Vec<u8> {
-    let mut framed = Vec::with_capacity(5 + proto.len());
-    framed.push(GRPC_WEB_DATA_FLAG);
-    let len_u32 = u32::try_from(proto.len())
-        .unwrap_or_else(|_| unreachable!("request protobuf len always fits u32"));
-    framed.extend_from_slice(&len_u32.to_be_bytes());
-    framed.extend_from_slice(proto);
-    framed
-}
-
 /// Encode a canonical gRPC-Web framed `nockchain.public.v2.GetBlockDetailsRequest { height }`.
 ///
 /// Emits field 1 (`oneof selector { uint64 height = 1; }`) unconditionally, including `height == 0`.
@@ -271,6 +212,7 @@ pub fn encode_get_block_details_request(height: u64) -> Vec<u8> {
     proto.push(0x08); // field 1, wire type 0 (varint)
     write_varint(&mut proto, height);
     frame_grpc_web_data(&proto)
+        .unwrap_or_else(|_| unreachable!("GetBlockDetailsRequest is <= 11 bytes"))
 }
 
 /// Encode a canonical gRPC-Web framed `nockchain.public.v2.GetTransactionDetailsRequest { tx_id }`.
@@ -294,178 +236,16 @@ pub fn encode_get_transaction_details_request(tx_id_b58: &str) -> Result<Vec<u8>
     write_varint(&mut outer, inner.len() as u64);
     outer.extend_from_slice(&inner);
 
-    Ok(frame_grpc_web_data(&outer))
+    frame_grpc_web_data(&outer).map_err(ScannerError::GrpcWeb)
 }
 
-fn is_rfc9110_tchar(b: u8) -> bool {
-    matches!(
-        b,
-        b'!' | b'#'
-            | b'$'
-            | b'%'
-            | b'&'
-            | b'\''
-            | b'*'
-            | b'+'
-            | b'-'
-            | b'.'
-            | b'^'
-            | b'_'
-            | b'`'
-            | b'|'
-            | b'~'
-            | b'0'..=b'9'
-            | b'A'..=b'Z'
-            | b'a'..=b'z'
-    )
-}
-
-fn trim_http_ows(s: &str) -> &str {
-    let bytes = s.as_bytes();
-    let mut start = 0usize;
-    let mut end = bytes.len();
-    while start < end && matches!(bytes[start], b' ' | b'\t') {
-        start += 1;
-    }
-    while end > start && matches!(bytes[end - 1], b' ' | b'\t') {
-        end -= 1;
-    }
-    &s[start..end]
-}
-
-fn parse_grpc_web_trailers(payload: &[u8]) -> Result<bool, ScannerError> {
-    let text = core::str::from_utf8(payload)
-        .map_err(|_| ScannerError::Own(ScannerOwnError::GrpcWebMalformedFrame))?;
-    let mut saw_empty_line = false;
-    let mut status_ok = false;
-    let mut saw_status = false;
-
-    for raw_line in text.split('\n') {
-        let line = match raw_line.strip_suffix('\r') {
-            Some(stripped) => stripped,
-            None => raw_line,
-        };
-        if line.is_empty() {
-            saw_empty_line = true;
-            continue;
-        }
-        if saw_empty_line {
-            return Err(ScannerError::Own(ScannerOwnError::GrpcWebMalformedFrame));
-        }
-        for &b in line.as_bytes() {
-            if (b < 0x20 && b != b'\t') || b == 0x7f {
-                return Err(ScannerError::Own(ScannerOwnError::GrpcWebMalformedFrame));
-            }
-        }
-        let Some((name, raw_val)) = line.split_once(':') else {
-            return Err(ScannerError::Own(ScannerOwnError::GrpcWebMalformedFrame));
-        };
-        if name.is_empty() || !name.as_bytes().iter().all(|&b| is_rfc9110_tchar(b)) {
-            return Err(ScannerError::Own(ScannerOwnError::GrpcWebMalformedFrame));
-        }
-        if name.eq_ignore_ascii_case("grpc-status") {
-            if saw_status {
-                return Err(ScannerError::Own(ScannerOwnError::GrpcWebMalformedFrame));
-            }
-            saw_status = true;
-            let val = trim_http_ows(raw_val);
-            if val == "0" {
-                status_ok = true;
-            } else {
-                return Err(ScannerError::Own(ScannerOwnError::GrpcWebErrorStatus));
-            }
-        }
-    }
-
-    Ok(status_ok)
-}
-
-/// Strictly unwrap a unary `application/grpc-web+proto` response body into a zero-copy protobuf
-/// message slice, validating uncompressed framing, bounds, trailing bytes, and `grpc-status: 0`.
+/// Backwards-compatible `ScannerError` mold over [`crate::grpc_web::unwrap_grpc_web_unary`]
+/// preserving the public `nocket_wasm::unwrap_grpc_web_unary` Rust signature.
 pub fn unwrap_grpc_web_unary(
     raw_bytes: &[u8],
     http_grpc_status_ok: bool,
 ) -> Result<&[u8], ScannerError> {
-    if raw_bytes.len() > MAX_GRPC_WEB_RESPONSE_BYTES {
-        return Err(ScannerError::Own(ScannerOwnError::GrpcWebFrameTooLarge));
-    }
-    let mut off = 0usize;
-    let mut data_span: Option<(usize, usize)> = None;
-    let mut saw_trailers = false;
-    let mut trailers_status_ok = false;
-
-    while off < raw_bytes.len() {
-        let header_end = off
-            .checked_add(5)
-            .filter(|&end| end <= raw_bytes.len())
-            .ok_or(ScannerError::Own(ScannerOwnError::GrpcWebMalformedFrame))?;
-        let flag = raw_bytes[off];
-        let len_arr: [u8; 4] = raw_bytes[off + 1..header_end]
-            .try_into()
-            .map_err(|_| ScannerError::Own(ScannerOwnError::GrpcWebMalformedFrame))?;
-        let frame_len = usize::try_from(u32::from_be_bytes(len_arr))
-            .map_err(|_| ScannerError::Own(ScannerOwnError::GrpcWebFrameTooLarge))?;
-        off = header_end;
-
-        if (flag & GRPC_WEB_COMPRESSED_MASK) != 0 {
-            return Err(ScannerError::Own(
-                ScannerOwnError::GrpcWebUnsupportedCompression,
-            ));
-        }
-
-        let payload_end = off
-            .checked_add(frame_len)
-            .filter(|&end| end <= raw_bytes.len())
-            .ok_or(ScannerError::Own(ScannerOwnError::GrpcWebMalformedFrame))?;
-
-        match flag {
-            GRPC_WEB_DATA_FLAG => {
-                if saw_trailers || data_span.is_some() {
-                    return Err(ScannerError::Own(ScannerOwnError::GrpcWebMalformedFrame));
-                }
-                if frame_len > MAX_RPC_REPLY_BYTES {
-                    return Err(ScannerError::Own(ScannerOwnError::GrpcWebFrameTooLarge));
-                }
-                data_span = Some((off, payload_end));
-            }
-            GRPC_WEB_TRAILERS_FLAG => {
-                if saw_trailers {
-                    return Err(ScannerError::Own(ScannerOwnError::GrpcWebMalformedFrame));
-                }
-                if frame_len > MAX_GRPC_WEB_TRAILERS_BYTES {
-                    return Err(ScannerError::Own(ScannerOwnError::GrpcWebFrameTooLarge));
-                }
-                saw_trailers = true;
-                trailers_status_ok = parse_grpc_web_trailers(&raw_bytes[off..payload_end])?;
-            }
-            _ => return Err(ScannerError::Own(ScannerOwnError::GrpcWebMalformedFrame)),
-        }
-
-        off = payload_end;
-    }
-
-    if saw_trailers {
-        if !trailers_status_ok {
-            return Err(ScannerError::Own(ScannerOwnError::GrpcWebMissingStatus));
-        }
-    } else if !http_grpc_status_ok {
-        return Err(ScannerError::Own(ScannerOwnError::GrpcWebMissingStatus));
-    }
-
-    let Some((start, end)) = data_span else {
-        return Err(ScannerError::Own(ScannerOwnError::GrpcWebMalformedFrame));
-    };
-    Ok(&raw_bytes[start..end])
-}
-
-fn unwrap_error_to_upstream_failure(err: ScannerError) -> UpstreamFailure {
-    match err {
-        ScannerError::Own(ScannerOwnError::GrpcWebErrorStatus) => UpstreamFailure::Transport,
-        ScannerError::Own(ScannerOwnError::GrpcWebFrameTooLarge) => {
-            UpstreamFailure::Mold(MoldError::PayloadTooLarge)
-        }
-        _ => UpstreamFailure::Mold(MoldError::WireDecode),
-    }
+    grpc_web_unwrap_unary(raw_bytes, http_grpc_status_ok).map_err(ScannerError::GrpcWeb)
 }
 
 fn parse_watch_first_name(raw: &str) -> Result<Digest, ScannerError> {
@@ -1127,14 +907,14 @@ impl VaneFilterScanner {
         let upstream = UpstreamId(upstream_id);
         Self::validate_block_reply_slot(round, upstream)?;
 
-        let outcome = match unwrap_grpc_web_unary(grpc_web_bytes, http_grpc_status_ok) {
+        let outcome = match grpc_web_unwrap_unary(grpc_web_bytes, http_grpc_status_ok) {
             Ok(proto_bytes) => match decode_rpc_reply(RpcKind::GetBlockDetails, proto_bytes) {
                 Ok(RpcReply::BlockDetails(Ok(reply))) => Ok(reply),
                 Ok(RpcReply::BlockDetails(Err(op_err))) => Err(UpstreamFailure::Rpc(op_err)),
                 Ok(_) => Err(UpstreamFailure::Mold(MoldError::WireDecode)),
                 Err(mold_err) => Err(UpstreamFailure::Mold(mold_err)),
             },
-            Err(unwrap_err) => Err(unwrap_error_to_upstream_failure(unwrap_err)),
+            Err(unwrap_err) => Err(grpc_web_error_to_upstream_failure(unwrap_err)),
         };
 
         round
@@ -1250,7 +1030,7 @@ impl VaneFilterScanner {
         let upstream = UpstreamId(upstream_id);
         let idx = Self::validate_tx_reply_slot(round, tx_index, upstream)?;
 
-        let outcome = match unwrap_grpc_web_unary(grpc_web_bytes, http_grpc_status_ok) {
+        let outcome = match grpc_web_unwrap_unary(grpc_web_bytes, http_grpc_status_ok) {
             Ok(proto_bytes) => {
                 match decode_rpc_reply(RpcKind::GetTransactionDetails, proto_bytes) {
                     Ok(RpcReply::TransactionDetails(Ok(lookup))) => Ok(lookup),
@@ -1261,7 +1041,7 @@ impl VaneFilterScanner {
                     Err(mold_err) => Err(UpstreamFailure::Mold(mold_err)),
                 }
             }
-            Err(unwrap_err) => Err(unwrap_error_to_upstream_failure(unwrap_err)),
+            Err(unwrap_err) => Err(grpc_web_error_to_upstream_failure(unwrap_err)),
         };
 
         round
@@ -1741,7 +1521,7 @@ mod tests {
         assert_eq!(unwrap_grpc_web_unary(&no_trailers, true), Ok(&payload[..]));
         assert_eq!(
             unwrap_grpc_web_unary(&no_trailers, false),
-            Err(ScannerError::Own(ScannerOwnError::GrpcWebMissingStatus))
+            Err(ScannerError::GrpcWeb(GrpcWebError::MissingStatus))
         );
 
         // Compressed bit (0x01 or 0x81) refused.
@@ -1749,16 +1529,14 @@ mod tests {
         comp[0] = 0x01;
         assert_eq!(
             unwrap_grpc_web_unary(&comp, true),
-            Err(ScannerError::Own(
-                ScannerOwnError::GrpcWebUnsupportedCompression
-            ))
+            Err(ScannerError::GrpcWeb(GrpcWebError::UnsupportedCompression))
         );
 
         // Non-zero grpc-status refused.
         let err_status = grpc_web_frame(payload, Some("grpc-status: 13\r\ngrpc-message: boom\r\n"));
         assert_eq!(
             unwrap_grpc_web_unary(&err_status, true),
-            Err(ScannerError::Own(ScannerOwnError::GrpcWebErrorStatus))
+            Err(ScannerError::GrpcWeb(GrpcWebError::ErrorStatus))
         );
 
         // Bare \r, control char, missing `:`, duplicate grpc-status, embedded blank line all refused.
@@ -1772,7 +1550,7 @@ mod tests {
             let f = grpc_web_frame(payload, Some(bad_trailer));
             assert_eq!(
                 unwrap_grpc_web_unary(&f, true),
-                Err(ScannerError::Own(ScannerOwnError::GrpcWebMalformedFrame)),
+                Err(ScannerError::GrpcWeb(GrpcWebError::MalformedFrame)),
                 "expected malformed frame for trailer {bad_trailer:?}"
             );
         }
@@ -1782,13 +1560,13 @@ mod tests {
         trunc.pop();
         assert_eq!(
             unwrap_grpc_web_unary(&trunc, true),
-            Err(ScannerError::Own(ScannerOwnError::GrpcWebMalformedFrame))
+            Err(ScannerError::GrpcWeb(GrpcWebError::MalformedFrame))
         );
         let mut trailing = ok_frame;
         trailing.push(0x00);
         assert_eq!(
             unwrap_grpc_web_unary(&trailing, true),
-            Err(ScannerError::Own(ScannerOwnError::GrpcWebMalformedFrame))
+            Err(ScannerError::GrpcWeb(GrpcWebError::MalformedFrame))
         );
     }
 

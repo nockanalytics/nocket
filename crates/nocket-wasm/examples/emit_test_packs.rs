@@ -13,7 +13,9 @@ use nocket_core::filter::{
     compute_filter_header_chain, encode_filter_batch, BlockFilter, FilterHeader,
 };
 use nocket_core::reducer::pack_verified_pages;
-use nocket_core::rpc::Identity;
+use nocket_core::rpc::{
+    encode_note_v2_proto, Identity, Note, NoteDataEntry, NoteName, NotePayload,
+};
 use nocket_core::Digest;
 
 const MAINNET_147499_ZKPOW: &[u8] =
@@ -707,4 +709,254 @@ fn main() {
     );
 
     emit_filter_fixtures(&out_dir);
+    emit_wallet_rpc_fixtures(&out_dir);
+}
+
+fn pb_u64_wrap(val: u64) -> Vec<u8> {
+    let mut out = Vec::new();
+    if val != 0 {
+        pb_varint(&mut out, 1, val);
+    }
+    out
+}
+
+fn pb_name(first: Digest, last: Digest) -> Vec<u8> {
+    let mut out = Vec::new();
+    pb_bytes(&mut out, 1, &pb_hash(first));
+    pb_bytes(&mut out, 2, &pb_hash(last));
+    out
+}
+
+fn pb_v1_note(
+    origin_page: u64,
+    first: Digest,
+    last: Digest,
+    assets: u64,
+    note_data: &[(&str, &[u8])],
+    unknown_tail: Option<&[u8]>,
+) -> Vec<u8> {
+    let mut nd = Vec::new();
+    for (k, b) in note_data {
+        let mut entry = Vec::new();
+        pb_str(&mut entry, 1, k);
+        pb_bytes(&mut entry, 2, b);
+        pb_bytes(&mut nd, 1, &entry);
+    }
+    let mut v1 = Vec::new();
+    pb_bytes(&mut v1, 1, &pb_u64_wrap(1));
+    pb_bytes(&mut v1, 2, &pb_u64_wrap(origin_page));
+    pb_bytes(&mut v1, 3, &pb_name(first, last));
+    pb_bytes(&mut v1, 4, &nd);
+    pb_bytes(&mut v1, 5, &pb_u64_wrap(assets));
+    if let Some(extra) = unknown_tail {
+        v1.extend_from_slice(extra);
+    }
+    let mut note = Vec::new();
+    pb_bytes(&mut note, 2, &v1);
+    note
+}
+
+fn pb_balance_frame(
+    height: u64,
+    block_id: Digest,
+    next_page_token: &str,
+    entries: &[(Digest, Digest, Vec<u8>)],
+) -> Vec<u8> {
+    let mut bal = Vec::new();
+    for (first, last, note_bytes) in entries {
+        let mut entry = Vec::new();
+        pb_bytes(&mut entry, 1, &pb_name(*first, *last));
+        pb_bytes(&mut entry, 2, note_bytes);
+        pb_bytes(&mut bal, 1, &entry);
+    }
+    pb_bytes(&mut bal, 2, &pb_u64_wrap(height));
+    pb_bytes(&mut bal, 3, &pb_hash(block_id));
+    let mut page = Vec::new();
+    if !next_page_token.is_empty() {
+        pb_str(&mut page, 1, next_page_token);
+    }
+    pb_bytes(&mut bal, 4, &page);
+    let mut resp = Vec::new();
+    pb_bytes(&mut resp, 1, &bal);
+    grpc_web_ok(&resp)
+}
+
+fn encode_b64_std(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    let mut chunks = bytes.chunks_exact(3);
+    for chunk in &mut chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    match chunks.remainder() {
+        [] => {}
+        [a] => {
+            let n = u32::from(*a) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        [a, b] => {
+            let n = (u32::from(*a) << 16) | (u32::from(*b) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => unreachable!(),
+    }
+    out
+}
+
+fn emit_wallet_rpc_fixtures(out_dir: &Path) {
+    let first = ok(Digest::from_base58(FUND_FIRST_NAME_B58), "fund first_name");
+    let last_p1 = ok(Digest::from_belts([0, 0, 0, 0, 1]), "last p1");
+    let last_p2 = ok(Digest::from_belts([0, 0, 0, 0, 2]), "last p2");
+    let block_id = synth_digest(501);
+    let tx_id = synth_digest(502);
+
+    let special_key = "a\"b\\c\n\u{0000}";
+    let special_blob: &[u8] = &[0xfb, 0xff];
+
+    // Page 1: upstream 0 and upstream 1 carry distinct unknown fields on the same NoteV1.
+    let note_p1_u0 = pb_v1_note(
+        u64::MAX,
+        first,
+        last_p1,
+        u64::MAX,
+        &[(special_key, special_blob)],
+        Some(&[0xfa, 0x01, 0x02, 0x11, 0x22]),
+    );
+    let note_p1_u1 = pb_v1_note(
+        u64::MAX,
+        first,
+        last_p1,
+        u64::MAX,
+        &[(special_key, special_blob)],
+        Some(&[0xfa, 0x01, 0x02, 0x33, 0x44]),
+    );
+    let bal_p1_u0 = pb_balance_frame(
+        u64::MAX,
+        block_id,
+        "tok\"0",
+        &[(first, last_p1, note_p1_u0)],
+    );
+    let bal_p1_u1 = pb_balance_frame(
+        u64::MAX,
+        block_id,
+        "tok\\1",
+        &[(first, last_p1, note_p1_u1)],
+    );
+
+    // Page 2: terminal page (`has_more = false`) with strictly greater note_name.
+    let note_p2 = pb_v1_note(206_292, first, last_p2, 65_536, &[], None);
+    let bal_p2 = pb_balance_frame(u64::MAX, block_id, "", &[(first, last_p2, note_p2)]);
+
+    let canonical_p1_note = Note {
+        origin_page: u64::MAX,
+        name: NoteName {
+            first,
+            last: last_p1,
+        },
+        assets: u64::MAX,
+        payload: NotePayload::V1 {
+            note_data: vec![NoteDataEntry {
+                key: special_key.to_string(),
+                blob: special_blob.to_vec(),
+            }],
+        },
+    };
+    let canonical_p1_b64 = encode_b64_std(&ok(
+        encode_note_v2_proto(&canonical_p1_note),
+        "canonical p1 note",
+    ));
+
+    // Broadcast responses: Ack & Operator PokeFailed (code 4).
+    let mut ack_resp = Vec::new();
+    pb_bytes(&mut ack_resp, 1, &[]);
+    let send_ack = grpc_web_ok(&ack_resp);
+
+    let mut op_err = Vec::new();
+    pb_varint(&mut op_err, 1, 4); // ERROR_CODE_POKE_FAILED = 4
+    pb_str(&mut op_err, 2, "kernel poke failed");
+    let mut err_resp = Vec::new();
+    pb_bytes(&mut err_resp, 2, &op_err);
+    let send_poke_failed = grpc_web_ok(&err_resp);
+
+    // TransactionAccepted responses: true & false.
+    let mut acc_t = Vec::new();
+    pb_varint(&mut acc_t, 1, 1);
+    let tx_acc_true = grpc_web_ok(&acc_t);
+
+    let mut acc_f = Vec::new();
+    pb_varint(&mut acc_f, 1, 0);
+    let tx_acc_false = grpc_web_ok(&acc_f);
+
+    // Minimal valid RawTransaction v1 bytes for encodeWalletSendTransactionRequest.
+    let mut ws = Vec::new();
+    pb_bytes(&mut ws, 3, &pb_u64_wrap(1_000));
+    let mut spend = Vec::new();
+    pb_bytes(&mut spend, 2, &ws);
+    let mut se = Vec::new();
+    pb_bytes(&mut se, 1, &pb_name(first, last_p1));
+    pb_bytes(&mut se, 2, &spend);
+    let mut raw_tx = Vec::new();
+    pb_bytes(&mut raw_tx, 1, &pb_u64_wrap(1));
+    pb_bytes(&mut raw_tx, 2, &pb_hash(tx_id));
+    pb_bytes(&mut raw_tx, 3, &se);
+
+    ok(
+        fs::write(out_dir.join("wallet_balance_p1_u0.bin"), &bal_p1_u0),
+        "write p1_u0",
+    );
+    ok(
+        fs::write(out_dir.join("wallet_balance_p1_u1.bin"), &bal_p1_u1),
+        "write p1_u1",
+    );
+    ok(
+        fs::write(out_dir.join("wallet_balance_p2.bin"), &bal_p2),
+        "write p2",
+    );
+    ok(
+        fs::write(out_dir.join("wallet_send_ack.bin"), &send_ack),
+        "write ack",
+    );
+    ok(
+        fs::write(
+            out_dir.join("wallet_send_poke_failed.bin"),
+            &send_poke_failed,
+        ),
+        "write poke_failed",
+    );
+    ok(
+        fs::write(out_dir.join("wallet_tx_accepted_true.bin"), &tx_acc_true),
+        "write acc_true",
+    );
+    ok(
+        fs::write(out_dir.join("wallet_tx_accepted_false.bin"), &tx_acc_false),
+        "write acc_false",
+    );
+    ok(
+        fs::write(out_dir.join("wallet_raw_tx_v1.bin"), &raw_tx),
+        "write raw_tx",
+    );
+
+    let meta_json = format!(
+        "{{\n  \"first_name\": \"{}\",\n  \"last_p1\": \"{}\",\n  \"last_p2\": \"{}\",\n  \"block_id\": \"{}\",\n  \"tx_id\": \"{}\",\n  \"canonical_p1_proto_note_b64\": \"{}\"\n}}\n",
+        first.to_base58(),
+        last_p1.to_base58(),
+        last_p2.to_base58(),
+        block_id.to_base58(),
+        tx_id.to_base58(),
+        canonical_p1_b64,
+    );
+    ok(
+        fs::write(out_dir.join("wallet_rpc_meta.json"), meta_json),
+        "write wallet_rpc_meta.json",
+    );
 }

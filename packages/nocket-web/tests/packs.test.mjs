@@ -52,6 +52,7 @@ const SAMPLE_LIMITS = moldKernelLimits(
     max_rpc_reply_bytes: 4 * 1024 * 1024,
     max_grpc_web_trailers_bytes: 8192,
     max_grpc_web_response_bytes: 4 * 1024 * 1024 + 10 + 8192,
+    max_grpc_web_request_bytes: 1024 * 1024 + 1024,
     max_concurrent_tx_rounds: 4,
     max_txs_per_block: 10000,
     max_upstreams: 32,
@@ -60,6 +61,10 @@ const SAMPLE_LIMITS = moldKernelLimits(
     rpc_path_get_block_details: "/nockchain.public.v2.NockchainBlockService/GetBlockDetails",
     rpc_path_get_transaction_details:
       "/nockchain.public.v2.NockchainBlockService/GetTransactionDetails",
+    rpc_path_wallet_get_balance: "/nockchain.public.v2.NockchainService/WalletGetBalance",
+    rpc_path_wallet_send_transaction:
+      "/nockchain.public.v2.NockchainService/WalletSendTransaction",
+    rpc_path_transaction_accepted: "/nockchain.public.v2.NockchainService/TransactionAccepted",
     scanner_error_codes: ["block_id_mismatch", "divergence", "unsupported_legacy_pubkey"],
     nkc1_magic: "NKC1",
     max_checkpoint_anchor_bytes: MAX_CHECKPOINT_ANCHOR_BYTES,
@@ -80,6 +85,21 @@ const SAMPLE_LIMITS = moldKernelLimits(
     tamper_reducer_error_codes: [
       "header_conflict_with_verified_cache",
       "checkpoint_conflict",
+    ],
+    max_raw_tx_bytes: 1024 * 1024,
+    max_page_token_bytes: 1024,
+    max_notes_per_page: 2000,
+    max_wallet_balance_pages: 64,
+    max_wallet_balance_notes: 20000,
+    max_wallet_height_skew: 64,
+    default_max_height_skew: 2,
+    wallet_rpc_error_codes: [
+      "divergence",
+      "height_skew",
+      "propagation_skew",
+      "quorum_not_met",
+      "incomparable_pagination",
+      "snapshot_cursor_mismatch",
     ],
   })
 );
@@ -644,4 +664,69 @@ test("parseCheckpointBytes, moldCheckpointJson, moldWasmCodeError, isTamper, and
   assert.deepEqual(seenFileNames, [`state-${cpId}.nks1`]);
   assertMoldCode(() => createOpfsNks1Store(dirStub, SAMPLE_LIMITS, "../evil"), "invalid_checkpoint");
   await assertRejectsMoldCode(openNks1Store(SAMPLE_LIMITS, undefined, "ZZZ"), "invalid_checkpoint");
+});
+
+test("moldKernelLimits validates wallet RPC paths, skew ordering, and wallet_rpc_error_codes", () => {
+  const baseLimitsObj = {
+    max_proof_pack_bytes: 4 * 1024 * 1024,
+    max_headers_per_pack: 2048,
+    max_save_bytes: 5 * 1024 * 1024,
+    max_base58_len: 55,
+    nks1_magic: "NKS1",
+    default_required_k: 1,
+    default_upstream_count: 1,
+    verify_error_codes: ["zk_composition_mismatch"],
+    reducer_error_codes: ["header_conflict_with_verified_cache", "checkpoint_conflict"],
+    filter_epoch_size: 2048,
+    max_filter_batch_bytes: 4 * 1024 * 1024,
+    max_filters_per_batch: 2048,
+    max_watchlist_len: 4096,
+    max_rpc_reply_bytes: 4 * 1024 * 1024,
+    max_grpc_web_trailers_bytes: 8192,
+    max_grpc_web_response_bytes: 4 * 1024 * 1024 + 10 + 8192,
+    max_grpc_web_request_bytes: 1024 * 1024 + 1024,
+    max_concurrent_tx_rounds: 4,
+    max_txs_per_block: 10000,
+    max_upstreams: 32,
+    ngf1_magic: "NGF1",
+    filter_genesis_prev_hex: "0".repeat(64),
+    rpc_path_get_block_details: "/nockchain.public.v2.NockchainBlockService/GetBlockDetails",
+    rpc_path_get_transaction_details:
+      "/nockchain.public.v2.NockchainBlockService/GetTransactionDetails",
+    rpc_path_wallet_get_balance: "/nockchain.public.v2.NockchainService/WalletGetBalance",
+    rpc_path_wallet_send_transaction:
+      "/nockchain.public.v2.NockchainService/WalletSendTransaction",
+    rpc_path_transaction_accepted: "/nockchain.public.v2.NockchainService/TransactionAccepted",
+    scanner_error_codes: ["divergence"],
+    nkc1_magic: "NKC1",
+    max_checkpoint_anchor_bytes: MAX_CHECKPOINT_ANCHOR_BYTES,
+    max_checkpoint_bytes: MAX_CHECKPOINT_BYTES,
+    checkpoint_error_codes: ["bad_magic"],
+    save_error_codes: ["anchor_too_large"],
+    anchor_too_large_save_code: "anchor_too_large",
+    tamper_reducer_error_codes: [
+      "header_conflict_with_verified_cache",
+      "checkpoint_conflict",
+    ],
+    max_raw_tx_bytes: 1024 * 1024,
+    max_page_token_bytes: 1024,
+    max_notes_per_page: 2000,
+    max_wallet_balance_pages: 64,
+    max_wallet_balance_notes: 20000,
+    max_wallet_height_skew: 64,
+    default_max_height_skew: 2,
+    wallet_rpc_error_codes: ["divergence", "incomparable_pagination"],
+  };
+
+  for (const mutate of [
+    (o) => { o.default_max_height_skew = 65; }, // exceeds max_wallet_height_skew
+    (o) => { o.rpc_path_wallet_get_balance = "nockchain.public.v2.NockchainService/WalletGetBalance"; },
+    (o) => { o.rpc_path_wallet_send_transaction = "no-leading-slash"; },
+    (o) => { o.rpc_path_transaction_accepted = ""; },
+    (o) => { o.wallet_rpc_error_codes = []; },
+  ]) {
+    const copy = structuredClone(baseLimitsObj);
+    mutate(copy);
+    assertMoldCode(() => moldKernelLimits(JSON.stringify(copy)), "invalid_wasm_json");
+  }
 });

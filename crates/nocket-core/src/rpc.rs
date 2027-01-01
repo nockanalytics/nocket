@@ -26,6 +26,8 @@ pub const NICKS_PER_NOCK: u64 = 1 << 16;
 
 /// Maximum raw protobuf response payload bytes accepted before decode (4 MiB).
 pub const MAX_RPC_REPLY_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum raw transaction payload bytes accepted on broadcast/request encode (1 MiB).
+pub const MAX_RAW_TX_BYTES: usize = 1024 * 1024;
 /// Maximum protobuf message nesting depth enforced by the pre-decode scanner.
 pub const MAX_WIRE_DEPTH: usize = 32;
 /// Maximum total protobuf wire fields/tags across one response tree before prost allocates.
@@ -33,6 +35,14 @@ pub const MAX_WIRE_FIELDS: usize = 350_000;
 
 /// Maximum notes per `WalletGetBalance` page.
 pub const MAX_NOTES_PER_PAGE: usize = 2_000;
+/// Maximum `WalletGetBalance` pages fetched in one balance query session.
+pub const MAX_BALANCE_PAGES: usize = 64;
+/// Maximum cumulative notes accumulated across all pages of one balance query session.
+pub const MAX_BALANCE_NOTES: usize = 20_000;
+/// Default empty pagination token for the first page of a paginated RPC.
+pub const EMPTY_PAGE_TOKEN: &str = "";
+/// Default page item limit (`0` = server default hint).
+pub const DEFAULT_PAGE_LIMIT: u32 = 0;
 /// Maximum `NoteDataEntry` items on a single v1 note.
 pub const MAX_NOTE_DATA_ENTRIES_PER_NOTE: usize = 256;
 /// Cumulative maximum `NoteDataEntry` items across one balance page.
@@ -663,4 +673,36 @@ impl core::error::Error for MoldError {}
 /// Decode and strictly mold raw protobuf response bytes for an allowlisted `nockchain.public.v2` RPC.
 pub fn decode_rpc_reply(rpc: RpcKind, bytes: &[u8]) -> Result<RpcReply, MoldError> {
     crate::wire::decode_rpc_reply(rpc, bytes)
+}
+
+/// Encode a canonical `nockchain.public.v2.WalletGetBalanceRequest` protobuf payload.
+pub fn encode_wallet_get_balance_request(
+    selector: Identity,
+    page_limit: u32,
+    page_token: &str,
+    max_bytes: u64,
+) -> Result<Vec<u8>, MoldError> {
+    crate::wire::encode_wallet_get_balance_request(selector, page_limit, page_token, max_bytes)
+}
+
+/// Validate `raw_tx_bytes` (`<= MAX_RAW_TX_BYTES`, full 21-frame prescan, anti-smuggling `id` /
+/// `version` wire checks, `version in {0, 1}`, `1 <= spends.len() <= MAX_TX_IO`, and
+/// `raw_tx.id == tx_id`) and encode a canonical `nockchain.public.v2.WalletSendTransactionRequest`
+/// preserving `raw_tx_bytes` verbatim in field 2.
+pub fn encode_wallet_send_transaction_request(
+    tx_id: Digest,
+    raw_tx_bytes: &[u8],
+) -> Result<Vec<u8>, MoldError> {
+    crate::wire::encode_wallet_send_transaction_request(tx_id, raw_tx_bytes)
+}
+
+/// Encode a canonical `nockchain.public.v2.TransactionAcceptedRequest` protobuf payload.
+pub fn encode_transaction_accepted_request(tx_id: Digest) -> Vec<u8> {
+    crate::wire::encode_transaction_accepted_request(tx_id)
+}
+
+/// Validate all domain invariants on [`Note`] and encode a canonical `nockchain.common.v2.Note`
+/// protobuf payload (used for lossless consensus-derived note re-encoding, never raw echo).
+pub fn encode_note_v2_proto(note: &Note) -> Result<Vec<u8>, MoldError> {
+    crate::wire::encode_note_v2_proto(note)
 }

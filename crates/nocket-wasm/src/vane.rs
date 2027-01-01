@@ -18,18 +18,25 @@ use nocket_core::filter::{
     FilterHeader, FILTER_EPOCH_SIZE, MAX_FILTERS_PER_BATCH, MAX_FILTER_BATCH_BYTES,
     MAX_WATCHLIST_LEN, NGF1_MAGIC,
 };
-use nocket_core::quorum::{KofN, KofNError, SkewPolicy, UpstreamId, MAX_UPSTREAMS};
+use nocket_core::quorum::{
+    KofN, KofNError, SkewPolicy, UpstreamId, DEFAULT_MAX_HEIGHT_SKEW, MAX_UPSTREAMS,
+};
 use nocket_core::reducer::{
     reduce, Card, Event, KernelState, PackPlanError, PackVerifyPlan, ReducerError, RequestId,
     SaveError, MAX_HEADERS_PER_PACK, MAX_PROOF_PACK_BYTES, MAX_SAVE_BYTES, NKS1_MAGIC,
 };
-use nocket_core::rpc::{RpcKind, MAX_RPC_REPLY_BYTES};
+use nocket_core::rpc::{
+    MoldError, RpcKind, MAX_BALANCE_NOTES, MAX_BALANCE_PAGES, MAX_NOTES_PER_PAGE,
+    MAX_PAGE_TOKEN_BYTES, MAX_RAW_TX_BYTES, MAX_RPC_REPLY_BYTES,
+};
 use nocket_core::{Header, ProofKind, VerifyError, MAX_BASE58_LEN, MAX_TXS_PER_BLOCK};
 
-use crate::filters::{
-    scanner_error_codes, MAX_CONCURRENT_TX_ROUNDS, MAX_GRPC_WEB_RESPONSE_BYTES,
-    MAX_GRPC_WEB_TRAILERS_BYTES,
+use crate::filters::{scanner_error_codes, MAX_CONCURRENT_TX_ROUNDS};
+use crate::grpc_web::{
+    MAX_GRPC_WEB_REQUEST_BYTES, MAX_GRPC_WEB_RESPONSE_BYTES, MAX_GRPC_WEB_TRAILERS_BYTES,
 };
+use crate::wallet_rpc::MAX_WALLET_HEIGHT_SKEW;
+use crate::wallet_vane::wallet_rpc_error_codes;
 
 /// Default single-mirror attested-pack policy owned by `nocket-wasm` (`TC-02`).
 pub const DEFAULT_REQUIRED_K: u16 = 1;
@@ -47,6 +54,9 @@ pub fn kernel_limits_json() -> String {
     let filter_genesis_prev_hex = FilterHeader::GENESIS_PREV.to_hex();
     let rpc_path_get_block_details = RpcKind::GetBlockDetails.grpc_path();
     let rpc_path_get_transaction_details = RpcKind::GetTransactionDetails.grpc_path();
+    let rpc_path_wallet_get_balance = RpcKind::WalletGetBalance.grpc_path();
+    let rpc_path_wallet_send_transaction = RpcKind::WalletSendTransaction.grpc_path();
+    let rpc_path_transaction_accepted = RpcKind::TransactionAccepted.grpc_path();
     let verify_codes = format_json_str_array(VERIFY_ERROR_CODES);
     let reducer_codes = format_json_str_array(REDUCER_ERROR_CODES);
     let derived_scanner_codes = scanner_error_codes();
@@ -57,8 +67,10 @@ pub fn kernel_limits_json() -> String {
     let save_codes = format_json_str_array(&derived_save_codes);
     let anchor_too_large_save_code = save_error_code(&SaveError::AnchorTooLarge);
     let tamper_reducer_codes = format_json_str_array(TAMPER_REDUCER_ERROR_CODES);
+    let derived_wallet_rpc_codes = wallet_rpc_error_codes();
+    let wallet_rpc_codes = format_json_str_array(&derived_wallet_rpc_codes);
     format!(
-        "{{\"max_proof_pack_bytes\":{MAX_PROOF_PACK_BYTES},\"max_headers_per_pack\":{MAX_HEADERS_PER_PACK},\"max_save_bytes\":{MAX_SAVE_BYTES},\"max_base58_len\":{MAX_BASE58_LEN},\"nks1_magic\":\"{magic}\",\"default_required_k\":{DEFAULT_REQUIRED_K},\"default_upstream_count\":{DEFAULT_UPSTREAM_COUNT},\"verify_error_codes\":{verify_codes},\"reducer_error_codes\":{reducer_codes},\"filter_epoch_size\":{FILTER_EPOCH_SIZE},\"max_filter_batch_bytes\":{MAX_FILTER_BATCH_BYTES},\"max_filters_per_batch\":{MAX_FILTERS_PER_BATCH},\"max_watchlist_len\":{MAX_WATCHLIST_LEN},\"max_rpc_reply_bytes\":{MAX_RPC_REPLY_BYTES},\"max_grpc_web_trailers_bytes\":{MAX_GRPC_WEB_TRAILERS_BYTES},\"max_grpc_web_response_bytes\":{MAX_GRPC_WEB_RESPONSE_BYTES},\"max_concurrent_tx_rounds\":{MAX_CONCURRENT_TX_ROUNDS},\"max_txs_per_block\":{MAX_TXS_PER_BLOCK},\"max_upstreams\":{MAX_UPSTREAMS},\"ngf1_magic\":\"{ngf1_magic}\",\"filter_genesis_prev_hex\":\"{filter_genesis_prev_hex}\",\"rpc_path_get_block_details\":\"{rpc_path_get_block_details}\",\"rpc_path_get_transaction_details\":\"{rpc_path_get_transaction_details}\",\"scanner_error_codes\":{scanner_codes},\"nkc1_magic\":\"{nkc1_magic}\",\"max_checkpoint_anchor_bytes\":{MAX_CHECKPOINT_ANCHOR_BYTES},\"max_checkpoint_bytes\":{MAX_CHECKPOINT_BYTES},\"checkpoint_error_codes\":{checkpoint_codes},\"save_error_codes\":{save_codes},\"anchor_too_large_save_code\":\"{anchor_too_large_save_code}\",\"tamper_reducer_error_codes\":{tamper_reducer_codes}}}"
+        "{{\"max_proof_pack_bytes\":{MAX_PROOF_PACK_BYTES},\"max_headers_per_pack\":{MAX_HEADERS_PER_PACK},\"max_save_bytes\":{MAX_SAVE_BYTES},\"max_base58_len\":{MAX_BASE58_LEN},\"nks1_magic\":\"{magic}\",\"default_required_k\":{DEFAULT_REQUIRED_K},\"default_upstream_count\":{DEFAULT_UPSTREAM_COUNT},\"verify_error_codes\":{verify_codes},\"reducer_error_codes\":{reducer_codes},\"filter_epoch_size\":{FILTER_EPOCH_SIZE},\"max_filter_batch_bytes\":{MAX_FILTER_BATCH_BYTES},\"max_filters_per_batch\":{MAX_FILTERS_PER_BATCH},\"max_watchlist_len\":{MAX_WATCHLIST_LEN},\"max_rpc_reply_bytes\":{MAX_RPC_REPLY_BYTES},\"max_grpc_web_trailers_bytes\":{MAX_GRPC_WEB_TRAILERS_BYTES},\"max_grpc_web_response_bytes\":{MAX_GRPC_WEB_RESPONSE_BYTES},\"max_grpc_web_request_bytes\":{MAX_GRPC_WEB_REQUEST_BYTES},\"max_concurrent_tx_rounds\":{MAX_CONCURRENT_TX_ROUNDS},\"max_txs_per_block\":{MAX_TXS_PER_BLOCK},\"max_upstreams\":{MAX_UPSTREAMS},\"ngf1_magic\":\"{ngf1_magic}\",\"filter_genesis_prev_hex\":\"{filter_genesis_prev_hex}\",\"rpc_path_get_block_details\":\"{rpc_path_get_block_details}\",\"rpc_path_get_transaction_details\":\"{rpc_path_get_transaction_details}\",\"rpc_path_wallet_get_balance\":\"{rpc_path_wallet_get_balance}\",\"rpc_path_wallet_send_transaction\":\"{rpc_path_wallet_send_transaction}\",\"rpc_path_transaction_accepted\":\"{rpc_path_transaction_accepted}\",\"scanner_error_codes\":{scanner_codes},\"nkc1_magic\":\"{nkc1_magic}\",\"max_checkpoint_anchor_bytes\":{MAX_CHECKPOINT_ANCHOR_BYTES},\"max_checkpoint_bytes\":{MAX_CHECKPOINT_BYTES},\"checkpoint_error_codes\":{checkpoint_codes},\"save_error_codes\":{save_codes},\"anchor_too_large_save_code\":\"{anchor_too_large_save_code}\",\"tamper_reducer_error_codes\":{tamper_reducer_codes},\"max_raw_tx_bytes\":{MAX_RAW_TX_BYTES},\"max_page_token_bytes\":{MAX_PAGE_TOKEN_BYTES},\"max_notes_per_page\":{MAX_NOTES_PER_PAGE},\"max_wallet_balance_pages\":{MAX_BALANCE_PAGES},\"max_wallet_balance_notes\":{MAX_BALANCE_NOTES},\"max_wallet_height_skew\":{MAX_WALLET_HEIGHT_SKEW},\"default_max_height_skew\":{DEFAULT_MAX_HEIGHT_SKEW},\"wallet_rpc_error_codes\":{wallet_rpc_codes}}}"
     )
 }
 
@@ -68,7 +80,7 @@ pub fn decode_checkpoint_json(bytes: &[u8]) -> Result<String, VaneError> {
     Ok(cp.to_json())
 }
 
-fn dedup_codes(tables: &[&[&'static str]]) -> Vec<&'static str> {
+pub(crate) fn dedup_codes(tables: &[&[&'static str]]) -> Vec<&'static str> {
     let mut out = Vec::new();
     for table in tables {
         for &code in *table {
@@ -389,6 +401,22 @@ error_code_table!(pub(crate) KOFN_ERROR_CODES, pub(crate) kofn_error_code, KofNE
     KofNError::DuplicateUpstream(_) => "duplicate_upstream",
 });
 
+error_code_table!(pub(crate) MOLD_ERROR_CODES, pub(crate) mold_error_code, MoldError => {
+    MoldError::PayloadTooLarge => "rpc_payload_too_large",
+    MoldError::WireDecode => "wire_decode",
+    MoldError::MissingField(_) => "missing_field",
+    MoldError::InvalidField(_) => "invalid_field",
+    MoldError::FieldTooLarge(_) => "field_too_large",
+    MoldError::InvalidEnumValue(_, _) => "invalid_enum_value",
+    MoldError::InvalidBase58Hash(_) => "invalid_base58_hash",
+    MoldError::InvalidBase58Pubkey(_) => "invalid_base58_pubkey",
+    MoldError::BeltOutOfField(_) => "belt_out_of_field",
+    MoldError::NonCanonicalBigNum => "non_canonical_bignum",
+    MoldError::InconsistentField(_) => "inconsistent_field",
+    MoldError::DuplicateEntry(_) => "duplicate_entry",
+    MoldError::TooManyEntries(_) => "too_many_entries",
+});
+
 error_code_table!(pub(crate) CHECKPOINT_ERROR_CODES, pub(crate) checkpoint_error_code, CheckpointError => {
     CheckpointError::PayloadTooLarge => "payload_too_large",
     CheckpointError::Truncated => "truncated",
@@ -615,6 +643,7 @@ mod tests {
         assert!(json.contains("\"max_rpc_reply_bytes\":4194304"));
         assert!(json.contains("\"max_grpc_web_trailers_bytes\":8192"));
         assert!(json.contains("\"max_grpc_web_response_bytes\":4202506"));
+        assert!(json.contains("\"max_grpc_web_request_bytes\":1049600"));
         assert!(json.contains("\"max_concurrent_tx_rounds\":4"));
         assert!(json.contains("\"max_txs_per_block\":10000"));
         assert!(json.contains("\"max_upstreams\":32"));
@@ -628,6 +657,31 @@ mod tests {
         assert!(json.contains(
             "\"rpc_path_get_transaction_details\":\"/nockchain.public.v2.NockchainBlockService/GetTransactionDetails\""
         ));
+        assert!(json.contains(
+            "\"rpc_path_wallet_get_balance\":\"/nockchain.public.v2.NockchainService/WalletGetBalance\""
+        ));
+        assert!(json.contains(
+            "\"rpc_path_wallet_send_transaction\":\"/nockchain.public.v2.NockchainService/WalletSendTransaction\""
+        ));
+        assert!(json.contains(
+            "\"rpc_path_transaction_accepted\":\"/nockchain.public.v2.NockchainService/TransactionAccepted\""
+        ));
+        assert!(json.contains("\"max_raw_tx_bytes\":1048576"));
+        assert!(json.contains("\"max_page_token_bytes\":1024"));
+        assert!(json.contains("\"max_notes_per_page\":2000"));
+        assert!(json.contains("\"max_wallet_balance_pages\":64"));
+        assert!(json.contains("\"max_wallet_balance_notes\":20000"));
+        assert!(json.contains("\"max_wallet_height_skew\":64"));
+        assert!(json.contains("\"default_max_height_skew\":2"));
+        let derived_wallet_rpc = wallet_rpc_error_codes();
+        assert!(derived_wallet_rpc.contains(&"incomparable_pagination"));
+        assert!(derived_wallet_rpc.contains(&"snapshot_cursor_mismatch"));
+        assert!(derived_wallet_rpc.contains(&"grpc_web_frame_too_large"));
+        assert!(derived_wallet_rpc.contains(&"rpc_payload_too_large"));
+        assert!(derived_wallet_rpc.contains(&"unsupported_legacy_pubkey"));
+        for code in &derived_wallet_rpc {
+            assert!(json.contains(&format!("\"{code}\"")));
+        }
 
         assert!(json.contains("\"nkc1_magic\":\"NKC1\""));
         assert!(json.contains("\"max_checkpoint_anchor_bytes\":256"));
