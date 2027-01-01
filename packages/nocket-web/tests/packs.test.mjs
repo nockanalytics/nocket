@@ -22,6 +22,7 @@ import {
   parsePackPath,
   parsePollConfig,
   parseSameOriginWorkerUrl,
+  postGrpcWebUnary,
   readBoundedResponse,
   runFetchPack,
   sha256Hex,
@@ -179,12 +180,156 @@ test("parseSameOriginWorkerUrl blocks cross-origin and blob:/data:/javascript: U
   for (const bad of [
     "https://evil.example/worker.js",
     "http://nockanalytics.com/nocket/worker.js",
+    "https://user:pass@nockanalytics.com/nocket/worker.js",
     "blob:https://nockanalytics.com/1234-5678",
     "data:text/javascript,alert(1)",
     "javascript:void(0)",
     " /nocket/worker.js",
+    "/nocket/\\worker.js",
+    "/nocket/\tworker.js",
+    "chrome-extension://abcdefghijklmnopabcdefghijklmnop/worker.js",
   ]) {
     assertMoldCode(() => parseSameOriginWorkerUrl(bad, base), "invalid_worker_url");
+  }
+
+  // Chrome MV3 chrome-extension: strict same-ID enforcement (`SEC-04`).
+  const extBase = "chrome-extension://abcdefghijklmnopabcdefghijklmnop/offscreen.html";
+  assert.equal(
+    parseSameOriginWorkerUrl("/nocket/worker.js", extBase),
+    "chrome-extension://abcdefghijklmnopabcdefghijklmnop/nocket/worker.js"
+  );
+  assert.equal(
+    parseSameOriginWorkerUrl(
+      "chrome-extension://abcdefghijklmnopabcdefghijklmnop/nocket/worker.js",
+      extBase
+    ),
+    "chrome-extension://abcdefghijklmnopabcdefghijklmnop/nocket/worker.js"
+  );
+  for (const badExt of [
+    "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/nocket/worker.js",
+    "chrome-extension://zzzz/nocket/worker.js",
+    "chrome-extension://abcdefghijklmnopabcdefghijklmnop",
+    "chrome-extension://abcdefghijklmnopabcdefghijklmnop/",
+    "chrome-extension://abcdefghijklmnopabcdefghijklmnop:8080/worker.js",
+    "chrome-extension://user:pass@abcdefghijklmnopabcdefghijklmnop/worker.js",
+    "\\\\evil.com/worker.js",
+    "/a\tb/worker.js",
+    "https://nockanalytics.com/nocket/worker.js",
+    "blob:chrome-extension://abcdefghijklmnopabcdefghijklmnop/1234",
+  ]) {
+    assertMoldCode(() => parseSameOriginWorkerUrl(badExt, extBase), "invalid_worker_url");
+  }
+  assertMoldCode(
+    () =>
+      parseSameOriginWorkerUrl(
+        "chrome-extension://abcdefghijklmnopabcdefghijklmnop/worker.js",
+        "chrome-extension://abcdefghijklmnopabcdefghijklmnop:9000/offscreen.html"
+      ),
+    "invalid_worker_url"
+  );
+});
+
+test("postGrpcWebUnary validates origin, path, timeout, pre-abort, and cancels bodies on early reject", async () => {
+  const reqBytes = new Uint8Array([0x00, 0x00, 0x00, 0x00, 0x02, 0x08, 0x00]);
+  const allowed = new Set([SAMPLE_LIMITS.rpcPathWalletGetBalance]);
+
+  await assertRejectsMoldCode(
+    postGrpcWebUnary(
+      async () => {
+        throw new Error("must not call fetch");
+      },
+      "http://evil.example",
+      SAMPLE_LIMITS.rpcPathWalletGetBalance,
+      reqBytes,
+      SAMPLE_LIMITS,
+      allowed
+    ),
+    "invalid_mirror_origin"
+  );
+
+  await assertRejectsMoldCode(
+    postGrpcWebUnary(
+      async () => {
+        throw new Error("must not call fetch");
+      },
+      "https://rpc.example",
+      "/nockchain.public.v2.NockchainService/WalletGetBalance?foo=1",
+      reqBytes,
+      SAMPLE_LIMITS,
+      new Set(["/nockchain.public.v2.NockchainService/WalletGetBalance?foo=1"])
+    ),
+    "disallowed_rpc_path"
+  );
+
+  const preAborted = new AbortController();
+  preAborted.abort("cancel");
+  let fetchCount = 0;
+  await assertRejectsMoldCode(
+    postGrpcWebUnary(
+      async () => {
+        fetchCount += 1;
+        return new Response(new Uint8Array(5), { status: 200 });
+      },
+      "https://rpc.example",
+      SAMPLE_LIMITS.rpcPathWalletGetBalance,
+      reqBytes,
+      SAMPLE_LIMITS,
+      allowed,
+      { signal: preAborted.signal }
+    ),
+    "aborted"
+  );
+  assert.equal(fetchCount, 0);
+
+  for (const badTimeout of [0, -1, Infinity, 2_147_483_648, 10.5]) {
+    await assertRejectsMoldCode(
+      postGrpcWebUnary(
+        async () => new Response(new Uint8Array(5), { status: 200 }),
+        "https://rpc.example",
+        SAMPLE_LIMITS.rpcPathWalletGetBalance,
+        reqBytes,
+        SAMPLE_LIMITS,
+        allowed,
+        { timeoutMs: badTimeout }
+      ),
+      "invalid_timeout"
+    );
+  }
+
+  for (const [respInit, expectedCode] of [
+    [{ status: 500, headers: { "content-type": "application/grpc-web+proto" } }, "http_status"],
+    [{ status: 200, headers: { "content-type": "application/json" } }, "invalid_content_type"],
+    [
+      {
+        status: 200,
+        headers: { "content-type": "application/grpc-web+proto", "grpc-status": "14" },
+      },
+      "grpc_status_error",
+    ],
+  ]) {
+    let canceled = false;
+    const fakeResponse = {
+      status: respInit.status,
+      type: "cors",
+      headers: new Headers(respInit.headers),
+      body: {
+        async cancel() {
+          canceled = true;
+        },
+      },
+    };
+    await assertRejectsMoldCode(
+      postGrpcWebUnary(
+        async () => fakeResponse,
+        "https://rpc.example",
+        SAMPLE_LIMITS.rpcPathWalletGetBalance,
+        reqBytes,
+        SAMPLE_LIMITS,
+        allowed
+      ),
+      expectedCode
+    );
+    assert.equal(canceled, true, `expected body.cancel() for ${expectedCode}`);
   }
 });
 

@@ -12,8 +12,11 @@ export const CHECKPOINT_PROOF_HEADER_BYTES = 5;
 export const NKC1_PREFIX_KEY_BYTES =
   NKC1_MAGIC_BYTES.length + MAX_CHECKPOINT_ANCHOR_BYTES + CHECKPOINT_PROOF_HEADER_BYTES;
 
+export const DEFAULT_RPC_TIMEOUT_MS = 15_000;
+
 const MIN_POLL_INTERVAL_MS = 5_000;
 const MAX_POLL_INTERVAL_MS = 300_000;
+const MAX_TIMER_MS = 2_147_483_647;
 const MAX_U64 = 18446744073709551615n;
 
 const CANONICAL_DEC_RE = /^(?:0|[1-9][0-9]*)$/;
@@ -22,6 +25,11 @@ export const HEX_64_RE = /^[0-9a-f]{64}$/;
 const HEX_WORK_RE = /^0x(?:0|[1-9a-f][0-9a-f]*)$/;
 const BASE58_CHARS_RE = /^[1-9A-HJ-NP-Za-km-z]+$/;
 const CONTENT_LENGTH_RE = /^[0-9]+$/;
+const CHROME_EXTENSION_ID_RE = /^[a-p]{32}$/;
+// eslint-disable-next-line no-control-regex
+const ASCII_CTRL_RE = /[\x00-\x1f\x7f]/;
+// eslint-disable-next-line no-control-regex
+const GRPC_PATH_FORBIDDEN_RE = /[?#\\\x00-\x20\x7f]/;
 
 const HEAD_ROOT_KEYS = new Set([
   "schema_version",
@@ -1004,12 +1012,28 @@ export function parseMirrorOrigin(raw) {
 }
 
 /**
- * Validate `workerUrl` is same-origin AND same HTTP(S) protocol (blocks `blob:`, `data:`,
- * `javascript:` — `SEC-03`).
+ * Validate `workerUrl` is strictly same-origin across `https:`, `http:`, or Chrome MV3
+ * `chrome-extension:` (blocks `blob:`, `data:`, `javascript:`, credentials, backslashes,
+ * ASCII control chars, and cross-extension IDs — `SEC-03`, `SEC-04`).
  */
 export function parseSameOriginWorkerUrl(raw, baseHref) {
-  if (typeof raw !== "string" || raw.length === 0 || raw !== raw.trim()) {
+  if (
+    typeof raw !== "string" ||
+    raw.length === 0 ||
+    raw !== raw.trim() ||
+    raw.includes("\\") ||
+    ASCII_CTRL_RE.test(raw)
+  ) {
     throw new PackMoldError("invalid_worker_url", "workerUrl must be a trimmed non-empty string");
+  }
+  if (
+    typeof baseHref !== "string" ||
+    baseHref.length === 0 ||
+    baseHref !== baseHref.trim() ||
+    baseHref.includes("\\") ||
+    ASCII_CTRL_RE.test(baseHref)
+  ) {
+    throw new PackMoldError("invalid_worker_url", "baseHref must be a valid URL");
   }
   let base;
   let resolved;
@@ -1019,10 +1043,42 @@ export function parseSameOriginWorkerUrl(raw, baseHref) {
   } catch {
     throw new PackMoldError("invalid_worker_url", "workerUrl is not a valid URL");
   }
-  if (resolved.protocol !== "https:" && resolved.protocol !== "http:") {
-    throw new PackMoldError("invalid_worker_url", "workerUrl must use https: or http: protocol");
+  if (
+    base.username !== "" ||
+    base.password !== "" ||
+    resolved.username !== "" ||
+    resolved.password !== ""
+  ) {
+    throw new PackMoldError("invalid_worker_url", "workerUrl must not include credentials");
   }
-  if (resolved.protocol !== base.protocol || resolved.origin !== base.origin) {
+  if (resolved.protocol === "chrome-extension:") {
+    if (base.protocol !== "chrome-extension:") {
+      throw new PackMoldError("invalid_worker_url", "chrome-extension workerUrl requires chrome-extension base");
+    }
+    if (
+      !CHROME_EXTENSION_ID_RE.test(base.hostname) ||
+      resolved.hostname !== base.hostname ||
+      base.host !== base.hostname ||
+      resolved.host !== resolved.hostname
+    ) {
+      throw new PackMoldError("invalid_worker_url", "chrome-extension workerUrl must match exact extension ID");
+    }
+    if (!resolved.pathname.startsWith("/") || resolved.pathname.length <= 1) {
+      throw new PackMoldError("invalid_worker_url", "chrome-extension workerUrl requires a script path");
+    }
+    return resolved.href;
+  }
+  if (resolved.protocol !== "https:" && resolved.protocol !== "http:") {
+    throw new PackMoldError(
+      "invalid_worker_url",
+      "workerUrl must use https:, http:, or chrome-extension: protocol"
+    );
+  }
+  if (
+    resolved.protocol !== base.protocol ||
+    resolved.origin === "null" ||
+    resolved.origin !== base.origin
+  ) {
     throw new PackMoldError("invalid_worker_url", "workerUrl must be strictly same-origin");
   }
   return resolved.href;
@@ -1381,5 +1437,174 @@ export function assertVerifiedMatchesManifest(verifiedOutcome, manifest, kind) {
       "manifest_tip_mismatch",
       `verified pack (${verifiedOutcome.firstHeight}..=${verifiedOutcome.lastHeight}, ${verifiedOutcome.tip.blockId}) does not match manifest (${expectedFirst}..=${expectedLast}, ${expectedTipId})`
     );
+  }
+}
+
+/**
+ * Compose an optional parent `AbortSignal` with a strictly validated timeout (`1..=2_147_483_647` ms).
+ */
+export function composeTimeoutSignal(parentSignal, timeoutMs) {
+  if (
+    timeoutMs !== undefined &&
+    (typeof timeoutMs !== "number" ||
+      !Number.isSafeInteger(timeoutMs) ||
+      timeoutMs < 1 ||
+      timeoutMs > MAX_TIMER_MS)
+  ) {
+    throw new PackMoldError(
+      "invalid_timeout",
+      `timeoutMs must be an integer in [1, ${MAX_TIMER_MS}]`
+    );
+  }
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer = null;
+
+  const onParentAbort = () => {
+    controller.abort(parentSignal.reason || "aborted");
+  };
+
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort(parentSignal.reason || "aborted");
+    } else {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+
+  if (timeoutMs !== undefined && !controller.signal.aborted) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort("timeout");
+    }, timeoutMs);
+  }
+
+  return {
+    signal: controller.signal,
+    isTimedOut: () => timedOut,
+    cleanup() {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (parentSignal) {
+        parentSignal.removeEventListener("abort", onParentAbort);
+      }
+    },
+  };
+}
+
+/**
+ * Single-owner unary `application/grpc-web+proto` HTTP POST transport shared by `filters.js`
+ * and `wallet_rpc.js` (`SEC-05`). Callers pin their own closed `allowedPaths` Set (`PRIV-01`).
+ */
+export async function postGrpcWebUnary(
+  fetchImpl,
+  rpcOrigin,
+  grpcPath,
+  framedReqBytes,
+  limits,
+  allowedPaths,
+  { signal = undefined, timeoutMs = DEFAULT_RPC_TIMEOUT_MS } = {}
+) {
+  const origin = parseMirrorOrigin(rpcOrigin);
+  if (
+    typeof grpcPath !== "string" ||
+    !grpcPath.startsWith("/") ||
+    GRPC_PATH_FORBIDDEN_RE.test(grpcPath) ||
+    !(allowedPaths instanceof Set) ||
+    !allowedPaths.has(grpcPath)
+  ) {
+    throw new PackMoldError("disallowed_rpc_path", "gRPC-Web RPC path is not allowlisted");
+  }
+  if (
+    !(framedReqBytes instanceof Uint8Array) ||
+    framedReqBytes.byteLength < 5 ||
+    framedReqBytes.byteLength > limits.maxGrpcWebRequestBytes + 5
+  ) {
+    throw new PackMoldError("invalid_rpc_request", "framed gRPC-Web request bytes invalid or oversized");
+  }
+  if (signal && signal.aborted) {
+    throw new PackMoldError("aborted", "gRPC-Web request aborted");
+  }
+
+  const guard = composeTimeoutSignal(signal, timeoutMs);
+  try {
+    let response;
+    try {
+      response = await fetchImpl(`${origin}${grpcPath}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/grpc-web+proto",
+          "x-grpc-web": "1",
+          accept: "application/grpc-web+proto",
+        },
+        body: framedReqBytes,
+        mode: "cors",
+        credentials: "omit",
+        redirect: "error",
+        cache: "no-store",
+        referrerPolicy: "no-referrer",
+        signal: guard.signal,
+      });
+    } catch (err) {
+      if (guard.isTimedOut()) {
+        throw new PackMoldError("timeout", "gRPC-Web request timed out");
+      }
+      if (signal && signal.aborted) {
+        throw new PackMoldError("aborted", "gRPC-Web request aborted");
+      }
+      throw new PackMoldError("network_error", err instanceof Error ? err.message : String(err));
+    }
+
+    if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
+      await cancelBodyQuietly(response);
+      throw new PackMoldError("redirect_forbidden", `gRPC-Web redirect refused (${response.status})`);
+    }
+    if (response.status !== 200) {
+      await cancelBodyQuietly(response);
+      throw new PackMoldError("http_status", `unexpected gRPC-Web HTTP status ${response.status}`);
+    }
+
+    const ctRaw = response.headers ? response.headers.get("content-type") : null;
+    if (typeof ctRaw !== "string") {
+      await cancelBodyQuietly(response);
+      throw new PackMoldError("invalid_content_type", "missing gRPC-Web content-type header");
+    }
+    const mediaType = ctRaw.split(";", 1)[0].trim().toLowerCase();
+    if (mediaType !== "application/grpc-web" && mediaType !== "application/grpc-web+proto") {
+      await cancelBodyQuietly(response);
+      throw new PackMoldError("invalid_content_type", `unsupported gRPC-Web media type: ${mediaType}`);
+    }
+
+    const encRaw = response.headers ? response.headers.get("grpc-encoding") : null;
+    if (encRaw !== null && encRaw.trim().toLowerCase() !== "identity") {
+      await cancelBodyQuietly(response);
+      throw new PackMoldError("unsupported_grpc_encoding", "compressed gRPC-Web response refused");
+    }
+
+    const statusRaw = response.headers ? response.headers.get("grpc-status") : null;
+    let httpGrpcStatusOk = false;
+    if (statusRaw !== null) {
+      const trimmedStatus = statusRaw.trim();
+      if (trimmedStatus !== "0") {
+        await cancelBodyQuietly(response);
+        throw new PackMoldError("grpc_status_error", `non-zero HTTP grpc-status: ${trimmedStatus}`);
+      }
+      httpGrpcStatusOk = true;
+    }
+
+    let bytes;
+    try {
+      bytes = await readBoundedResponse(response, limits.maxGrpcWebResponseBytes, guard.signal);
+    } catch (err) {
+      if (guard.isTimedOut()) {
+        throw new PackMoldError("timeout", "gRPC-Web response timed out");
+      }
+      throw err;
+    }
+    return Object.freeze({ bytes, httpGrpcStatusOk });
+  } finally {
+    guard.cleanup();
   }
 }

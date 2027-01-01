@@ -62,6 +62,7 @@ class PackageWebBundleTests(unittest.TestCase):
             [f["path"] for f in verified["files"]],
             sorted((*pwb.WEB_SOURCE_FILES, *pwb.GENERATED_WASM_FILES)),
         )
+        self.assertIn("wallet_rpc.js", [f["path"] for f in verified["files"]])
 
     def test_rejects_non_wasm_magic(self) -> None:
         bad = self.root / "bad.wasm"
@@ -103,10 +104,19 @@ class PackageWebBundleTests(unittest.TestCase):
 
         # 4. Path traversal inside bundle-manifest.json fails verify.
         manifest_file = out / pwb.MANIFEST_FILENAME
-        doc = json.loads(manifest_file.read_text(encoding="utf-8"))
+        orig_manifest_text = manifest_file.read_text(encoding="utf-8")
+        doc = json.loads(orig_manifest_text)
         doc["files"][0]["path"] = "../escape.js"
         manifest_file.write_text(json.dumps(doc), encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "invalid bundle manifest path"):
+            pwb.verify_bundle(out)
+
+        # 5. Tampered manifest omitting wallet_rpc.js (even when deleted on disk) fails verify (`SEC-10`).
+        doc_missing = json.loads(orig_manifest_text)
+        doc_missing["files"] = [f for f in doc_missing["files"] if f["path"] != "wallet_rpc.js"]
+        manifest_file.write_text(json.dumps(doc_missing), encoding="utf-8")
+        (out / "wallet_rpc.js").unlink()
+        with self.assertRaisesRegex(ValueError, "required bundle files"):
             pwb.verify_bundle(out)
 
 

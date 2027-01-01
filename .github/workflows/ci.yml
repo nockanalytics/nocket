@@ -38,6 +38,7 @@ jobs:
           python3 -m unittest scripts/test_package_release.py
           python3 -m unittest scripts/test_package_web_bundle.py
           node --test packages/nocket-web/tests/packs.test.mjs
+          node --test packages/nocket-web/tests/wallet_rpc.test.mjs
 
       - name: Install toolchain from rust-toolchain.toml
         run: rustup show active-toolchain && rustc --version && cargo --version
@@ -185,7 +186,7 @@ jobs:
           cargo run -p nocket-wasm --example emit_test_packs --locked -- "$PACKS_TMPDIR"
           node crates/nocket-wasm/tests/wasm_bindgen_v8.mjs target/wasm-bindgen-nodejs "$PACKS_TMPDIR"
           NOCKET_WASM_NODEJS_DIR=target/wasm-bindgen-nodejs NOCKET_TEST_PACKS_DIR="$PACKS_TMPDIR" \
-            node --test packages/nocket-web/tests/sync.test.mjs
+            node --test packages/nocket-web/tests/sync.test.mjs packages/nocket-web/tests/filters.test.mjs packages/nocket-web/tests/wallet_rpc.test.mjs
           python3 scripts/package_web_bundle.py build \
             --wasm target/wasm32-unknown-unknown/release/nocket_wasm.wasm \
             --wasm-bindgen "$(command -v wasm-bindgen)" \
