@@ -5,6 +5,8 @@
 // all protocol/filter/RPC bounds come strictly from `moldKernelLimits(kernelLimitsJson())`).
 import {
   assertExactOwnKeys,
+  composeTimeoutSignal,
+  DEFAULT_RPC_TIMEOUT_MS,
   HEX_16_RE,
   HEX_64_RE,
   isPlainObject,
@@ -15,17 +17,18 @@ import {
   parseMirrorOrigin,
   parsePositiveSafeInt,
   parseSafeNonNegInt,
+  postGrpcWebUnary,
   readBoundedResponse,
   sha256Hex,
   toVaneError,
 } from "./packs.js";
 
+export { DEFAULT_RPC_TIMEOUT_MS };
 export const FILTER_HEAD_MANIFEST_PATH = "filters/v1/head.json";
 export const MAX_FILTER_HEAD_JSON_BYTES = 16_384;
 export const MAX_FILTER_INDEX_JSON_BYTES = 262_144;
 export const MAX_INDEX_EPOCHS = 1_024;
 export const DEFAULT_FILTER_FETCH_TIMEOUT_MS = 30_000;
-export const DEFAULT_RPC_TIMEOUT_MS = 15_000;
 // Allows 132-char legacy base58 Schnorr pubkeys through JS transport bounds so WASM's
 // `unsupported_legacy_pubkey` check rejects them with the exact kernel error code.
 export const MAX_WATCH_INPUT_LEN = 133;
@@ -746,45 +749,6 @@ export function parseFilterConfig(raw, defaultMirrorOrigin, limits = null) {
   });
 }
 
-function composeTimeoutSignal(parentSignal, timeoutMs) {
-  const controller = new AbortController();
-  let timedOut = false;
-  let timer = null;
-
-  const onParentAbort = () => {
-    controller.abort(parentSignal.reason || "aborted");
-  };
-
-  if (parentSignal) {
-    if (parentSignal.aborted) {
-      controller.abort(parentSignal.reason || "aborted");
-    } else {
-      parentSignal.addEventListener("abort", onParentAbort, { once: true });
-    }
-  }
-
-  if (typeof timeoutMs === "number" && timeoutMs > 0 && !controller.signal.aborted) {
-    timer = setTimeout(() => {
-      timedOut = true;
-      controller.abort("timeout");
-    }, timeoutMs);
-  }
-
-  return {
-    signal: controller.signal,
-    isTimedOut: () => timedOut,
-    cleanup() {
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      if (parentSignal) {
-        parentSignal.removeEventListener("abort", onParentAbort);
-      }
-    },
-  };
-}
-
 async function fetchMirrorFilterBytes(fetchImpl, url, maxBytes, signal, timeoutMs) {
   const guard = composeTimeoutSignal(signal, timeoutMs);
   try {
@@ -903,8 +867,8 @@ export async function runFetchFilterObject(
 }
 
 /**
- * Send one allowlisted unary gRPC-Web POST (`GetBlockDetails` or `GetTransactionDetails` ONLY).
- * Refuses `WalletGetBalance` and every other RPC path fail-closed (`PRIV-01`).
+ * `PRIV-01` gRPC-Web filter unary RPC gate: permits strictly `GetBlockDetails` and
+ * `GetTransactionDetails` (refuses `WalletGetBalance` fail-closed).
  */
 export async function callGrpcWebUnary(
   fetchImpl,
@@ -914,92 +878,14 @@ export async function callGrpcWebUnary(
   limits,
   { signal = undefined, timeoutMs = DEFAULT_RPC_TIMEOUT_MS } = {}
 ) {
-  if (
-    grpcPath !== limits.rpcPathGetBlockDetails &&
-    grpcPath !== limits.rpcPathGetTransactionDetails
-  ) {
-    throw new PackMoldError(
-      "disallowed_rpc_path",
-      "gRPC-Web filter client permits GetBlockDetails and GetTransactionDetails only"
-    );
-  }
-  if (!(framedReqBytes instanceof Uint8Array) || framedReqBytes.byteLength < 5) {
-    throw new PackMoldError("invalid_rpc_request", "framed gRPC-Web request bytes missing");
-  }
-
-  const guard = composeTimeoutSignal(signal, timeoutMs);
-  try {
-    let response;
-    try {
-      response = await fetchImpl(`${rpcOrigin}${grpcPath}`, {
-        method: "POST",
-        headers: {
-          "content-type": "application/grpc-web+proto",
-          "x-grpc-web": "1",
-          accept: "application/grpc-web+proto",
-        },
-        body: framedReqBytes,
-        mode: "cors",
-        credentials: "omit",
-        redirect: "error",
-        cache: "no-store",
-        referrerPolicy: "no-referrer",
-        signal: guard.signal,
-      });
-    } catch (err) {
-      if (guard.isTimedOut()) {
-        throw new PackMoldError("timeout", "gRPC-Web request timed out");
-      }
-      if (signal && signal.aborted) {
-        throw new PackMoldError("aborted", "gRPC-Web request aborted");
-      }
-      throw new PackMoldError("network_error", err instanceof Error ? err.message : String(err));
-    }
-
-    if (response.type === "opaqueredirect" || (response.status >= 300 && response.status < 400)) {
-      throw new PackMoldError("redirect_forbidden", `gRPC-Web redirect refused (${response.status})`);
-    }
-    if (response.status !== 200) {
-      throw new PackMoldError("http_status", `unexpected gRPC-Web HTTP status ${response.status}`);
-    }
-
-    const ctRaw = response.headers ? response.headers.get("content-type") : null;
-    if (typeof ctRaw !== "string") {
-      throw new PackMoldError("invalid_content_type", "missing gRPC-Web content-type header");
-    }
-    const mediaType = ctRaw.split(";", 1)[0].trim().toLowerCase();
-    if (mediaType !== "application/grpc-web" && mediaType !== "application/grpc-web+proto") {
-      throw new PackMoldError("invalid_content_type", `unsupported gRPC-Web media type: ${mediaType}`);
-    }
-
-    const encRaw = response.headers ? response.headers.get("grpc-encoding") : null;
-    if (encRaw !== null && encRaw.trim().toLowerCase() !== "identity") {
-      throw new PackMoldError("unsupported_grpc_encoding", "compressed gRPC-Web response refused");
-    }
-
-    const statusRaw = response.headers ? response.headers.get("grpc-status") : null;
-    let httpGrpcStatusOk = false;
-    if (statusRaw !== null) {
-      const trimmedStatus = statusRaw.trim();
-      if (trimmedStatus !== "0") {
-        throw new PackMoldError("grpc_status_error", `non-zero HTTP grpc-status: ${trimmedStatus}`);
-      }
-      httpGrpcStatusOk = true;
-    }
-
-    let bytes;
-    try {
-      bytes = await readBoundedResponse(response, limits.maxGrpcWebResponseBytes, guard.signal);
-    } catch (err) {
-      if (guard.isTimedOut()) {
-        throw new PackMoldError("timeout", "gRPC-Web response timed out");
-      }
-      throw err;
-    }
-    return Object.freeze({ bytes, httpGrpcStatusOk });
-  } finally {
-    guard.cleanup();
-  }
+  const allowedPaths = new Set([
+    limits.rpcPathGetBlockDetails,
+    limits.rpcPathGetTransactionDetails,
+  ]);
+  return postGrpcWebUnary(fetchImpl, rpcOrigin, grpcPath, framedReqBytes, limits, allowedPaths, {
+    signal,
+    timeoutMs,
+  });
 }
 
 /**

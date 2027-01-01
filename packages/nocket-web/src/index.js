@@ -30,6 +30,7 @@ export { createMemoryFilterCacheStore, openFilterCacheStore } from "./opfs.js";
 export {
   assertVerifiedMatchesManifest,
   CHECKPOINT_PROOF_HEADER_BYTES,
+  composeTimeoutSignal,
   HEAD_MANIFEST_PATH,
   MANIFEST_NETWORK,
   MAX_CHECKPOINT_ANCHOR_BYTES,
@@ -51,6 +52,7 @@ export {
   parsePackPath,
   parsePollConfig,
   parseSameOriginWorkerUrl,
+  postGrpcWebUnary,
   readBoundedResponse,
   runFetchHead,
   runFetchPack,
@@ -58,3 +60,22 @@ export {
   toVaneError,
 } from "./packs.js";
 export { initSyncState, peekWorkerStatus, reduce } from "./sync.js";
+export {
+  buildBalanceAttemptSchedule,
+  createWalletRpcClient,
+  decodeCanonicalBase64Std,
+  DEFAULT_MAX_SKEW_RETRIES,
+  MAX_PRIVACY_DECOYS,
+  MAX_PRIVACY_JITTER_MS,
+  MAX_RPC_TIMEOUT_MS,
+  MAX_SKEW_RETRIES,
+  MAX_STATIC_DECOY_POOL_SIZE,
+  MIN_RPC_TIMEOUT_MS,
+  moldBalancePageJson,
+  moldBroadcastJson,
+  moldTxAcceptedJson,
+  moldWalletRpcError,
+  parseWalletRpcConfig,
+  SKEW_RETRY_BACKOFF_MS,
+  uniformBelow,
+} from "./wallet_rpc.js";

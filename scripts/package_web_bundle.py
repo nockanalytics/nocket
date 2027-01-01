@@ -33,6 +33,7 @@ WEB_SOURCE_FILES = (
     "packs.js",
     "sync.js",
     "verify_worker.js",
+    "wallet_rpc.js",
     "worker.js",
 )
 GENERATED_WASM_FILES = (
@@ -230,6 +231,13 @@ def verify_bundle(bundle_dir: Path, repo_root: Path = REPO_ROOT) -> dict:
         actual_names.add(child.name)
 
     expected_names = set(expected_by_path.keys())
+    required_bundle_names = set((*WEB_SOURCE_FILES, *GENERATED_WASM_FILES))
+    if expected_names != required_bundle_names:
+        extra = sorted(expected_names - required_bundle_names)
+        missing = sorted(required_bundle_names - expected_names)
+        raise ValueError(
+            f"manifest file set does not match required bundle files (missing={missing}, extra={extra})"
+        )
     if actual_names != expected_names:
         extra = sorted(actual_names - expected_names)
         missing = sorted(expected_names - actual_names)
