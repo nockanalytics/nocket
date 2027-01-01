@@ -25,8 +25,25 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 1
+          fetch-depth: 0
           persist-credentials: false
+
+      - name: Enforce UTC (+0000) commit timestamps on pull requests
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          BAD=0
+          while IFS='|' read -r sha ad cd; do
+            case "$ad" in
+              *" +0000") ;;
+              *) echo "error: commit $sha has non-UTC author date: $ad (commit with TZ=UTC)" >&2; BAD=1 ;;
+            esac
+            case "$cd" in
+              *" +0000") ;;
+              *) echo "error: commit $sha has non-UTC committer date: $cd (commit with TZ=UTC)" >&2; BAD=1 ;;
+            esac
+          done < <(git log --format='%H|%ai|%ci' "origin/${{ github.base_ref }}..HEAD^2")
+          test "$BAD" -eq 0
 
       - name: Install system protoc and python3-yaml
         run: |
@@ -178,7 +195,10 @@ jobs:
           set -euo pipefail
           CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser)"
           test -x "$CHROME_BIN"
-          cargo build --release --target wasm32-unknown-unknown -p nocket-wasm --locked
+          CARGO_HOME_EFF="${CARGO_HOME:-$HOME/.cargo}"
+          RUSTUP_HOME_EFF="${RUSTUP_HOME:-$HOME/.rustup}"
+          RUSTFLAGS="--remap-path-prefix=${HOME}=/home_redacted --remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=${RUSTUP_HOME_EFF}=/rustup --remap-path-prefix=${GITHUB_WORKSPACE}=/build" \
+            cargo build --release --target wasm32-unknown-unknown -p nocket-wasm --locked
           wasm-bindgen --target nodejs --out-dir target/wasm-bindgen-nodejs target/wasm32-unknown-unknown/release/nocket_wasm.wasm
           PACKS_TMPDIR="$(mktemp -d)"
           BUNDLE_TMPDIR="$(mktemp -d)"
