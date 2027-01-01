@@ -119,6 +119,37 @@ class PackageWebBundleTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "required bundle files"):
             pwb.verify_bundle(out)
 
+    def test_rejects_unremapped_host_paths_in_build_and_verify(self) -> None:
+        mac_prefix = b"/" + b"Users" + b"/"
+        for needle in (
+            mac_prefix + b"alice/.cargo/registry/src/foo.rs",
+            b"/" + b"home" + b"/runner/.cargo/git/checkouts/bar.rs",
+            b"C:\\" + b"Users" + b"\\alice\\.cargo\\registry\\baz.rs",
+            b"/opt/custom/.cargo/registry/src/qux.rs",
+            b"/opt/custom/.rustup/toolchains/stable/lib.rs",
+        ):
+            tainted = self.root / "tainted.wasm"
+            tainted.write_bytes(pwb.WASM_MAGIC + b"\x00" + needle + b"\x00")
+            with self.assertRaisesRegex(ValueError, "unremapped host path prefix"):
+                pwb.build_bundle(tainted, str(self.fake_cli), self.root / "out_tainted")
+
+        # verify_bundle also refuses a bundle whose manifest hashes match a tainted .wasm
+        out = self.root / "bundle_tainted_verify"
+        pwb.build_bundle(self.fake_wasm, str(self.fake_cli), out)
+        tainted_bytes = pwb.WASM_MAGIC + b"\x00" + mac_prefix + b"dev/project/src/lib.rs\x00"
+        wasm_out = out / "nocket_wasm_bg.wasm"
+        wasm_out.write_bytes(tainted_bytes)
+        manifest_file = out / pwb.MANIFEST_FILENAME
+        doc = json.loads(manifest_file.read_text(encoding="utf-8"))
+        byte_len, digest = pwb.sha256_file(wasm_out)
+        for entry in doc["files"]:
+            if entry["path"] == "nocket_wasm_bg.wasm":
+                entry["byte_len"] = byte_len
+                entry["sha256"] = digest
+        manifest_file.write_text(json.dumps(doc, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "unremapped host path prefix"):
+            pwb.verify_bundle(out)
+
 
 if __name__ == "__main__":
     unittest.main()
