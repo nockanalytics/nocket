@@ -73,7 +73,7 @@ class PackageReleaseTests(unittest.TestCase):
         workflow_targets = [entry["target"] for entry in matrix_entries]
         self.assertEqual(workflow_targets, list(pr.TARGETS))
 
-        allowed_runners = {"macos-15", "ubuntu-24.04"}
+        allowed_runners = {"macos-15", "macos-15-intel", "ubuntu-24.04"}
         workflow_os = [entry["os"] for entry in matrix_entries]
         self.assertTrue(set(workflow_os).issubset(allowed_runners))
         self.assertIn("macos-15", workflow_os)
