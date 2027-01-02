@@ -24,6 +24,29 @@ const GRPC_WEB_DATA_FLAG: u8 = 0x00;
 const GRPC_WEB_TRAILERS_FLAG: u8 = 0x80;
 const GRPC_WEB_COMPRESSED_MASK: u8 = 0x01;
 
+/// Closed 3-state representation of the HTTP response `grpc-status` header.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HttpGrpcStatus {
+    /// No `grpc-status` HTTP response header was present (status must arrive in `0x80` trailers).
+    Absent,
+    /// HTTP response carried `grpc-status: 0`.
+    Ok,
+    /// HTTP response carried a present non-zero or malformed `grpc-status` header.
+    Error,
+}
+
+impl HttpGrpcStatus {
+    /// Strict closed-tag parser for the JS/WASM boundary (`"absent" | "ok" | "error"`).
+    pub fn parse_tag(tag: &str) -> Result<Self, GrpcWebError> {
+        match tag {
+            "absent" => Ok(Self::Absent),
+            "ok" => Ok(Self::Ok),
+            "error" => Ok(Self::Error),
+            _ => Err(GrpcWebError::MalformedFrame),
+        }
+    }
+}
+
 /// Closed fail-closed error enum for unary gRPC-Web request framing and response unwrapping.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum GrpcWebError {
@@ -158,12 +181,15 @@ fn parse_grpc_web_trailers(payload: &[u8]) -> Result<bool, GrpcWebError> {
 /// Strictly unwrap a unary `application/grpc-web+proto` response body into a zero-copy protobuf
 /// message slice, validating uncompressed framing, bounds, trailing bytes, and `grpc-status: 0`.
 ///
-/// Browser JS callers MUST route any HTTP response carrying a present non-zero `grpc-status`
-/// header directly to `pushFailure(upstream_id, false)` rather than `pushFrame(..., false)`.
+/// Fails closed immediately on [`HttpGrpcStatus::Error`] even if a `0x80` trailers frame also
+/// claims `grpc-status: 0`.
 pub fn unwrap_grpc_web_unary(
     raw_bytes: &[u8],
-    http_grpc_status_ok: bool,
+    http_status: HttpGrpcStatus,
 ) -> Result<&[u8], GrpcWebError> {
+    if http_status == HttpGrpcStatus::Error {
+        return Err(GrpcWebError::ErrorStatus);
+    }
     if raw_bytes.len() > MAX_GRPC_WEB_RESPONSE_BYTES {
         return Err(GrpcWebError::FrameTooLarge);
     }
@@ -224,7 +250,7 @@ pub fn unwrap_grpc_web_unary(
         if !trailers_status_ok {
             return Err(GrpcWebError::MissingStatus);
         }
-    } else if !http_grpc_status_ok {
+    } else if http_status != HttpGrpcStatus::Ok {
         return Err(GrpcWebError::MissingStatus);
     }
 
@@ -252,7 +278,7 @@ mod tests {
 
     use super::{
         frame_grpc_web_data, grpc_web_error_code, unwrap_grpc_web_unary, GrpcWebError,
-        MAX_GRPC_WEB_REQUEST_BYTES,
+        HttpGrpcStatus, MAX_GRPC_WEB_REQUEST_BYTES,
     };
 
     #[test]
@@ -262,7 +288,41 @@ mod tests {
             Err(e) => panic!("small payload must frame: {e:?}"),
         };
         assert_eq!(ok, vec![0x00, 0x00, 0x00, 0x00, 0x03, b'a', b'b', b'c']);
-        assert_eq!(unwrap_grpc_web_unary(&ok, true), Ok(&b"abc"[..]));
+        assert_eq!(
+            unwrap_grpc_web_unary(&ok, HttpGrpcStatus::Ok),
+            Ok(&b"abc"[..])
+        );
+        assert_eq!(
+            unwrap_grpc_web_unary(&ok, HttpGrpcStatus::Absent),
+            Err(GrpcWebError::MissingStatus)
+        );
+        // HttpGrpcStatus::Error fails closed even when 0x80 trailers carry grpc-status: 0!
+        let mut ok_with_trailers = ok.clone();
+        let tr = b"grpc-status: 0\r\n";
+        ok_with_trailers.push(0x80);
+        ok_with_trailers.extend_from_slice(&(tr.len() as u32).to_be_bytes());
+        ok_with_trailers.extend_from_slice(tr);
+        assert_eq!(
+            unwrap_grpc_web_unary(&ok_with_trailers, HttpGrpcStatus::Absent),
+            Ok(&b"abc"[..])
+        );
+        assert_eq!(
+            unwrap_grpc_web_unary(&ok_with_trailers, HttpGrpcStatus::Error),
+            Err(GrpcWebError::ErrorStatus)
+        );
+        assert_eq!(
+            HttpGrpcStatus::parse_tag("absent"),
+            Ok(HttpGrpcStatus::Absent)
+        );
+        assert_eq!(HttpGrpcStatus::parse_tag("ok"), Ok(HttpGrpcStatus::Ok));
+        assert_eq!(
+            HttpGrpcStatus::parse_tag("error"),
+            Ok(HttpGrpcStatus::Error)
+        );
+        assert_eq!(
+            HttpGrpcStatus::parse_tag("invalid"),
+            Err(GrpcWebError::MalformedFrame)
+        );
 
         let oversized = vec![0u8; MAX_GRPC_WEB_REQUEST_BYTES + 1];
         let err = frame_grpc_web_data(&oversized);

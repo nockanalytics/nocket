@@ -470,157 +470,89 @@ fn populate_disjoint_chains(
     up1: &mut MockPrivacyUpstreamState,
     real_r1: Digest,
     real_r2: Digest,
-) -> (
-    BTreeSet<Digest>,
-    BTreeSet<Digest>,
-    BTreeSet<Digest>,
-    Digest,
-    Digest,
-    Digest,
-    Digest,
-) {
-    // 16 blocks (0..=15): even heights go to upstream 0 (`h % 2 == 0`), odd heights to upstream 1 (`h % 2 == 1`).
-    // Each upstream has 6 live non-whale exclusive digests + 2 shared digests + 1 zero-UTXO + 1 whale.
+) -> (BTreeSet<Digest>, BTreeSet<Digest>, Digest, Digest) {
+    // 64 shared blocks (0..=63) on BOTH upstreams (realistic honest nodes):
+    // - Heights 0..=59 each have a unique live non-whale coinbase `first_name` (60 total) so the
+    //   keyed per-session SHA-256 partition assigns ~30 blocks to up0 and ~30 to up1 with zero
+    //   mod-2 hardcoding.
+    // - Heights 0..=3 also include 2 shared lock hashes on both upstreams (verified subtracted if
+    //   harvested by both, or exclusive if only one partition owns them).
+    // - Heights 60..=63 hold zero-UTXO and multi-page whale candidates (must never be selected).
+    let mut live_single_page = BTreeSet::new();
     let shared_locks = [d(500), d(501)];
     let shared_firsts: BTreeSet<Digest> = shared_locks.iter().map(|&l| cb_first(l)).collect();
+    let zero_digest = cb_first(d(700));
+    let whale_digest = cb_first(d(701));
 
-    let mut a_only = BTreeSet::new();
-    let mut b_only = BTreeSet::new();
-    let zero_a = cb_first(d(700));
-    let whale_a = cb_first(d(701));
-    let zero_b = cb_first(d(800));
-    let whale_b = cb_first(d(801));
-
-    for i in 0..6u64 {
-        let h_even = i * 2;
-        let lock_a = d(100 + i);
-        let first_a = cb_first(lock_a);
-        a_only.insert(first_a);
-        let mut cb_entries = vec![(lock_a, 10_000)];
-        if i < 2 {
-            cb_entries.push((shared_locks[i as usize], 10_000));
+    for h in 0..60u64 {
+        let lock = d(1_000 + h);
+        let first = cb_first(lock);
+        live_single_page.insert(first);
+        let mut cb_entries = vec![(lock, 10_000)];
+        if h < 4 {
+            cb_entries.push((shared_locks[(h % 2) as usize], 10_000));
         }
-        up0.blocks.insert(
-            h_even,
-            MockBlock {
-                height: h_even,
-                block_id: d(20_000 + h_even),
-                parent: d(20_000 + h_even.saturating_sub(1)),
-                coinbase_v1: cb_entries,
-            },
-        );
-        up0.balances.insert(
-            first_a,
-            MockBalanceEntry {
-                notes: vec![v1_balance_entry(first_a, d(300 + i), 10_000, "a")],
-                next_page_token: String::new(),
-                page2_notes: Vec::new(),
-                height: 15,
-                block_id: d(20_015),
-            },
-        );
-
-        let h_odd = i * 2 + 1;
-        let lock_b = d(200 + i);
-        let first_b = cb_first(lock_b);
-        b_only.insert(first_b);
-        let mut cb_entries_b = vec![(lock_b, 20_000)];
-        if i < 2 {
-            cb_entries_b.push((shared_locks[i as usize], 20_000));
+        let blk = MockBlock {
+            height: h,
+            block_id: d(20_000 + h),
+            parent: d(20_000 + h.saturating_sub(1)),
+            coinbase_v1: cb_entries,
+        };
+        let bal = MockBalanceEntry {
+            notes: vec![v1_balance_entry(first, d(3_000 + h), 10_000, "live")],
+            next_page_token: String::new(),
+            page2_notes: Vec::new(),
+            height: 63,
+            block_id: d(20_063),
+        };
+        for up in [&mut *up0, &mut *up1] {
+            up.blocks.insert(h, blk.clone());
+            up.balances.insert(first, bal.clone());
         }
-        up1.blocks.insert(
-            h_odd,
-            MockBlock {
-                height: h_odd,
-                block_id: d(20_000 + h_odd),
-                parent: d(20_000 + h_odd.saturating_sub(1)),
-                coinbase_v1: cb_entries_b,
-            },
-        );
-        up1.balances.insert(
-            first_b,
-            MockBalanceEntry {
-                notes: vec![v1_balance_entry(first_b, d(400 + i), 20_000, "b")],
-                next_page_token: String::new(),
-                page2_notes: Vec::new(),
-                height: 15,
-                block_id: d(20_015),
-            },
-        );
     }
 
-    // Add zero-UTXO and live-whale candidates on heights 12 (up0) and 13 (up1).
-    up0.blocks.insert(
-        12,
-        MockBlock {
-            height: 12,
-            block_id: d(20_012),
-            parent: d(20_011),
+    for h in 60..=63u64 {
+        let blk = MockBlock {
+            height: h,
+            block_id: d(20_000 + h),
+            parent: d(20_000 + h.saturating_sub(1)),
             coinbase_v1: vec![(d(700), 1_000), (d(701), 1_000)],
-        },
-    );
-    up0.balances.insert(
-        zero_a,
-        MockBalanceEntry {
-            notes: Vec::new(),
-            next_page_token: String::new(),
-            page2_notes: Vec::new(),
-            height: 15,
-            block_id: d(20_015),
-        },
-    );
-    up0.balances.insert(
-        whale_a,
-        MockBalanceEntry {
-            notes: vec![v1_balance_entry(whale_a, d(750), 999_999, "whale")],
-            next_page_token: "whale-page-2".to_owned(),
-            page2_notes: vec![v1_balance_entry(whale_a, d(751), 999_999, "whale2")],
-            height: 15,
-            block_id: d(20_015),
-        },
-    );
-
-    up1.blocks.insert(
-        13,
-        MockBlock {
-            height: 13,
-            block_id: d(20_013),
-            parent: d(20_012),
-            coinbase_v1: vec![(d(800), 1_000), (d(801), 1_000)],
-        },
-    );
-    up1.balances.insert(
-        zero_b,
-        MockBalanceEntry {
-            notes: Vec::new(),
-            next_page_token: String::new(),
-            page2_notes: Vec::new(),
-            height: 15,
-            block_id: d(20_015),
-        },
-    );
-    up1.balances.insert(
-        whale_b,
-        MockBalanceEntry {
-            notes: vec![v1_balance_entry(whale_b, d(850), 999_999, "whale")],
-            next_page_token: "whale-page-2".to_owned(),
-            page2_notes: vec![v1_balance_entry(whale_b, d(851), 999_999, "whale2")],
-            height: 15,
-            block_id: d(20_015),
-        },
-    );
-
-    // Shared digests are live on both upstreams (so they WOULD be harvested by both if not subtracted).
-    for &sf in &shared_firsts {
+        };
         for up in [&mut *up0, &mut *up1] {
+            up.blocks.insert(h, blk.clone());
+        }
+    }
+
+    for up in [&mut *up0, &mut *up1] {
+        up.balances.insert(
+            zero_digest,
+            MockBalanceEntry {
+                notes: Vec::new(),
+                next_page_token: String::new(),
+                page2_notes: Vec::new(),
+                height: 63,
+                block_id: d(20_063),
+            },
+        );
+        up.balances.insert(
+            whale_digest,
+            MockBalanceEntry {
+                notes: vec![v1_balance_entry(whale_digest, d(750), 999_999, "whale")],
+                next_page_token: "whale-page-2".to_owned(),
+                page2_notes: vec![v1_balance_entry(whale_digest, d(751), 999_999, "whale2")],
+                height: 63,
+                block_id: d(20_063),
+            },
+        );
+        for &sf in &shared_firsts {
             up.balances.insert(
                 sf,
                 MockBalanceEntry {
                     notes: vec![v1_balance_entry(sf, d(550), 5_000, "shared")],
                     next_page_token: String::new(),
                     page2_notes: Vec::new(),
-                    height: 15,
-                    block_id: d(20_015),
+                    height: 63,
+                    block_id: d(20_063),
                 },
             );
         }
@@ -634,8 +566,8 @@ fn populate_disjoint_chains(
                 notes: vec![v1_balance_entry(real_r1, d(9001), 777_000, "r1-p1")],
                 next_page_token: format!("up{idx}-cursor-p2"),
                 page2_notes: vec![v1_balance_entry(real_r1, d(9002), 333_000, "r1-p2")],
-                height: 15,
-                block_id: d(20_015),
+                height: 63,
+                block_id: d(20_063),
             },
         );
         up.balances.insert(
@@ -644,30 +576,22 @@ fn populate_disjoint_chains(
                 notes: vec![v1_balance_entry(real_r2, d(9003), 123_000, "r2-p1")],
                 next_page_token: String::new(),
                 page2_notes: Vec::new(),
-                height: 15,
-                block_id: d(20_015),
+                height: 63,
+                block_id: d(20_063),
             },
         );
     }
 
-    (
-        a_only,
-        b_only,
-        shared_firsts,
-        zero_a,
-        whale_a,
-        zero_b,
-        whale_b,
-    )
+    (live_single_page, shared_firsts, zero_digest, whale_digest)
 }
 
 #[tokio::test]
 async fn asymmetric_isolation_anti_whale_sticky_polls_wire_page_request_and_continuation() {
     let real_r1 = d(1_001);
     let real_r2 = d(1_002);
-    let mut s0 = MockPrivacyUpstreamState::new(15);
-    let mut s1 = MockPrivacyUpstreamState::new(15);
-    let (a_only, b_only, shared, zero_a, whale_a, zero_b, whale_b) =
+    let mut s0 = MockPrivacyUpstreamState::new(63);
+    let mut s1 = MockPrivacyUpstreamState::new(63);
+    let (live_single_page, shared, zero_digest, whale_digest) =
         populate_disjoint_chains(&mut s0, &mut s1, real_r1, real_r2);
 
     let s0 = Arc::new(s0);
@@ -684,9 +608,7 @@ async fn asymmetric_isolation_anti_whale_sticky_polls_wire_page_request_and_cont
     let (proxy, driver) = spawn_proxy(&endpoints, 2, privacy).await;
     let mut client = connect_client(&proxy.addr).await;
 
-    // Warmup runs on first WalletGetBalance; start recording BEFORE calling WalletGetBalance,
-    // note that liveness probes use limit=64 while our real call uses distinctive limit=17, max_bytes=123_456.
-    // Call once to warm pools, then record 5 consecutive polls cleanly.
+    // Warmup runs on first WalletGetBalance; call once to warm pools, then record 5 polls cleanly.
     let first_resp = must(
         client
             .wallet_get_balance(pb_pub::WalletGetBalanceRequest {
@@ -716,8 +638,8 @@ async fn asymmetric_isolation_anti_whale_sticky_polls_wire_page_request_and_cont
     };
     assert!(page2_token.starts_with("nkt1:"));
 
-    // 5 consecutive polls on R1: verify sticky cohort, asymmetric isolation, anti-whale/zero-UTXO exclusion,
-    // and byte-identical PageRequest fields (limit=17, max_bytes=123_456, page_token="").
+    // 5 consecutive polls on R1: verify sticky cohort, asymmetric isolation (up0 decoys disjoint
+    // from up1 decoys), anti-whale/zero-UTXO exclusion, and byte-identical PageRequest fields.
     let mut seen_sets_up0: Vec<BTreeSet<Digest>> = Vec::new();
     let mut seen_sets_up1: Vec<BTreeSet<Digest>> = Vec::new();
 
@@ -765,25 +687,19 @@ async fn asymmetric_isolation_anti_whale_sticky_polls_wire_page_request_and_cont
         assert!(set0.contains(&real_r1));
         assert!(set1.contains(&real_r1));
 
-        for &decoy in set0.iter().filter(|&&x| x != real_r1) {
+        let decoys0: BTreeSet<Digest> = set0.iter().copied().filter(|&x| x != real_r1).collect();
+        let decoys1: BTreeSet<Digest> = set1.iter().copied().filter(|&x| x != real_r1).collect();
+        assert!(
+            decoys0.is_disjoint(&decoys1),
+            "asymmetric cross-upstream pools must be mutually disjoint"
+        );
+        for &decoy in decoys0.iter().chain(decoys1.iter()) {
             assert!(
-                b_only.contains(&decoy),
-                "up0 decoy must come strictly from B_only"
+                live_single_page.contains(&decoy) || shared.contains(&decoy),
+                "decoy must come from live single-page harvested digests"
             );
-            assert!(!a_only.contains(&decoy));
-            assert!(!shared.contains(&decoy));
-            assert_ne!(decoy, zero_b);
-            assert_ne!(decoy, whale_b);
-        }
-        for &decoy in set1.iter().filter(|&&x| x != real_r1) {
-            assert!(
-                a_only.contains(&decoy),
-                "up1 decoy must come strictly from A_only"
-            );
-            assert!(!b_only.contains(&decoy));
-            assert!(!shared.contains(&decoy));
-            assert_ne!(decoy, zero_a);
-            assert_ne!(decoy, whale_a);
+            assert_ne!(decoy, zero_digest);
+            assert_ne!(decoy, whale_digest);
         }
 
         seen_sets_up0.push(set0);
@@ -805,8 +721,10 @@ async fn asymmetric_isolation_anti_whale_sticky_polls_wire_page_request_and_cont
         });
     assert_eq!(inter0.len(), decoy_count + 1);
     assert_eq!(inter1.len(), decoy_count + 1);
+    let r1_decoys_0: BTreeSet<Digest> = inter0.iter().copied().filter(|&x| x != real_r1).collect();
+    let r1_decoys_1: BTreeSet<Digest> = inter1.iter().copied().filter(|&x| x != real_r1).collect();
 
-    // Poll a different real identity R2 -> distinct cohort on upstream 0 (with pool of 6, 3-of-6).
+    // Poll a different real identity R2 -> MUST receive a completely DISJOINT cohort on BOTH upstreams!
     s0.start_recording();
     s1.start_recording();
     must(
@@ -828,9 +746,50 @@ async fn asymmetric_isolation_anti_whale_sticky_polls_wire_page_request_and_cont
         .filter_map(|r| r.selector_first_name)
         .filter(|&x| x != real_r2)
         .collect();
+    let r2_decoys_1: BTreeSet<Digest> = s1
+        .recorded_calls()
+        .into_iter()
+        .filter_map(|r| r.selector_first_name)
+        .filter(|&x| x != real_r2)
+        .collect();
     assert_eq!(r2_decoys_0.len(), decoy_count);
+    assert_eq!(r2_decoys_1.len(), decoy_count);
+    assert!(
+        r1_decoys_0.is_disjoint(&r2_decoys_0),
+        "R1 and R2 cohorts on upstream 0 must be mutually disjoint"
+    );
+    assert!(
+        r1_decoys_1.is_disjoint(&r2_decoys_1),
+        "R1 and R2 cohorts on upstream 1 must be mutually disjoint"
+    );
 
-    // Continuation page (page_token set): Ok status, N real calls, 0 decoy calls (`TC-10`).
+    // Invalid/expired continuation cursor MUST fail closed with InvalidArgument and 0 upstream RPCs!
+    s0.start_recording();
+    s1.start_recording();
+    let bad_cursor_err = match client
+        .wallet_get_balance(pb_pub::WalletGetBalanceRequest {
+            selector: Some(pb_pub::wallet_get_balance_request::Selector::FirstName(
+                pb_v1::Base58Hash {
+                    hash: real_r2.to_base58(),
+                },
+            )),
+            page: Some(pb_v1::PageRequest {
+                client_page_items_limit: 17,
+                page_token: page2_token.clone(), // belongs to real_r1, not real_r2!
+                max_bytes: 123_456,
+            }),
+        })
+        .await
+    {
+        Ok(v) => panic!("expected InvalidArgument for mismatched cursor, got {v:?}"),
+        Err(status) => status,
+    };
+    assert_eq!(bad_cursor_err.code(), Code::InvalidArgument);
+    assert!(s0.recorded_calls().is_empty());
+    assert!(s1.recorded_calls().is_empty());
+
+    // Continuation page (page_token set): MUST send decoy_count + 1 covered calls per agreeing
+    // upstream using R1's exact sticky cohort (never naked R1!).
     s0.start_recording();
     s1.start_recording();
     let p2_resp = must(
@@ -857,12 +816,27 @@ async fn asymmetric_isolation_anti_whale_sticky_polls_wire_page_request_and_cont
     ));
     let p2_c0 = s0.recorded_calls();
     let p2_c1 = s1.recorded_calls();
-    assert_eq!(p2_c0.len(), 1);
-    assert_eq!(p2_c1.len(), 1);
-    assert_eq!(p2_c0[0].selector_first_name, Some(real_r1));
-    assert_eq!(p2_c1[0].selector_first_name, Some(real_r1));
-    assert!(!p2_c0[0].page_token.is_empty());
-    assert!(!p2_c1[0].page_token.is_empty());
+    assert_eq!(p2_c0.len(), decoy_count + 1);
+    assert_eq!(p2_c1.len(), decoy_count + 1);
+    let p2_set0: BTreeSet<Digest> = p2_c0.iter().filter_map(|r| r.selector_first_name).collect();
+    let p2_set1: BTreeSet<Digest> = p2_c1.iter().filter_map(|r| r.selector_first_name).collect();
+    assert_eq!(
+        p2_set0, inter0,
+        "page 2 must reuse R1's exact sticky cohort on up0"
+    );
+    assert_eq!(
+        p2_set1, inter1,
+        "page 2 must reuse R1's exact sticky cohort on up1"
+    );
+    for rec in p2_c0.iter().chain(p2_c1.iter()) {
+        assert_eq!(rec.limit, 17);
+        assert_eq!(rec.max_bytes, 123_456);
+        if rec.selector_first_name == Some(real_r1) {
+            assert!(!rec.page_token.is_empty());
+        } else {
+            assert!(rec.page_token.is_empty());
+        }
+    }
     assert_eq!(driver.active_request_count(), 0);
 
     proxy.stop().await;
@@ -970,58 +944,32 @@ async fn static_decoy_pool_serves_covered_balance_with_zero_harvest_rpcs() {
 async fn two_of_three_resilience_when_third_upstream_returns_tip_zero_or_errors() {
     let real = d(4_001);
     for third_fails in [false, true] {
-        let mut s0 = MockPrivacyUpstreamState::new(30);
-        let mut s1 = MockPrivacyUpstreamState::new(30);
+        let mut s0 = MockPrivacyUpstreamState::new(63);
+        let mut s1 = MockPrivacyUpstreamState::new(63);
         let mut s2 = MockPrivacyUpstreamState::new(0); // malicious tip=0 or failing
         s2.fail_all_block_rpcs = third_fails;
 
-        // Populate residue class j=0 (h % 3 == 0) on up0 and j=1 (h % 3 == 1) on up1.
-        for i in 0..6u64 {
-            let h0 = i * 3;
-            let lock0 = d(4_100 + i);
-            let f0 = cb_first(lock0);
-            s0.blocks.insert(
-                h0,
-                MockBlock {
-                    height: h0,
-                    block_id: d(30_000 + h0),
-                    parent: d(30_000 + h0.saturating_sub(1)),
-                    coinbase_v1: vec![(lock0, 10_000)],
-                },
-            );
-            s0.balances.insert(
-                f0,
-                MockBalanceEntry {
-                    notes: vec![v1_balance_entry(f0, d(4_200 + i), 10_000, "u0")],
-                    next_page_token: String::new(),
-                    page2_notes: Vec::new(),
-                    height: 30,
-                    block_id: d(30_030),
-                },
-            );
-
-            let h1 = i * 3 + 1;
-            let lock1 = d(4_300 + i);
-            let f1 = cb_first(lock1);
-            s1.blocks.insert(
-                h1,
-                MockBlock {
-                    height: h1,
-                    block_id: d(30_000 + h1),
-                    parent: d(30_000 + h1.saturating_sub(1)),
-                    coinbase_v1: vec![(lock1, 10_000)],
-                },
-            );
-            s1.balances.insert(
-                f1,
-                MockBalanceEntry {
-                    notes: vec![v1_balance_entry(f1, d(4_400 + i), 10_000, "u1")],
-                    next_page_token: String::new(),
-                    page2_notes: Vec::new(),
-                    height: 30,
-                    block_id: d(30_030),
-                },
-            );
+        // Populate shared 64-block chain (0..=63) on honest s0 and s1 (realistic honest nodes).
+        for h in 0..=63u64 {
+            let lock = d(4_100 + h);
+            let f = cb_first(lock);
+            let blk = MockBlock {
+                height: h,
+                block_id: d(30_000 + h),
+                parent: d(30_000 + h.saturating_sub(1)),
+                coinbase_v1: vec![(lock, 10_000)],
+            };
+            let bal = MockBalanceEntry {
+                notes: vec![v1_balance_entry(f, d(4_500 + h), 10_000, "live")],
+                next_page_token: String::new(),
+                page2_notes: Vec::new(),
+                height: 63,
+                block_id: d(30_063),
+            };
+            for up in [&mut s0, &mut s1] {
+                up.blocks.insert(h, blk.clone());
+                up.balances.insert(f, bal.clone());
+            }
         }
 
         for up in [&mut s0, &mut s1, &mut s2] {
@@ -1031,8 +979,8 @@ async fn two_of_three_resilience_when_third_upstream_returns_tip_zero_or_errors(
                     notes: vec![v1_balance_entry(real, d(4_900), 88_000, "ok")],
                     next_page_token: String::new(),
                     page2_notes: Vec::new(),
-                    height: 30,
-                    block_id: d(30_030),
+                    height: 63,
+                    block_id: d(30_063),
                 },
             );
         }
@@ -1139,13 +1087,13 @@ async fn fail_closed_on_unavailable_pool_and_legacy_pubkey_with_zero_real_balanc
 }
 
 #[tokio::test]
-async fn decoy_fault_isolation_real_divergence_and_height_skew_retry_preserve_sticky_cohort() {
+async fn decoy_fault_isolation_real_divergence_and_height_skew_single_attempt_no_retry_oracle() {
     let real = d(6_001);
     let decoys: Vec<Digest> = (6_100..6_106).map(d).collect();
 
-    // Part A: Decoys return gRPC INTERNAL, real R returns quorum notes -> Ok; R skews on attempt 0
-    // (height 15 vs 17, skew=2 > DEFAULT_MAX_HEIGHT_SKEW=1), then agrees on attempt 1 -> retry sends
-    // the exact same sticky D+1 set on both upstreams (never naked R!).
+    // Part A: HeightSkew MUST fail closed after 1 single attempt with Code::Unavailable (ZERO
+    // automatic retries, eliminating the active HeightSkew binary-search oracle!), while draining
+    // all decoy slots and keeping decoy faults isolated when a subsequent caller poll agrees.
     let mut s0 = MockPrivacyUpstreamState::new(17);
     let mut s1 = MockPrivacyUpstreamState::new(17);
     s0.fail_all_block_rpcs = true;
@@ -1182,6 +1130,39 @@ async fn decoy_fault_isolation_real_divergence_and_height_skew_retry_preserve_st
     let (proxy, driver) = spawn_proxy(&endpoints, 2, privacy).await;
     let mut client = connect_client(&proxy.addr).await;
 
+    // Poll 1: height 15 vs 17 -> Code::Unavailable after EXACTLY 1 attempt (decoy_count + 1 calls).
+    let skew_err = match client
+        .wallet_get_balance(pb_pub::WalletGetBalanceRequest {
+            selector: Some(pb_pub::wallet_get_balance_request::Selector::FirstName(
+                pb_v1::Base58Hash {
+                    hash: real.to_base58(),
+                },
+            )),
+            page: None,
+        })
+        .await
+    {
+        Ok(v) => panic!("expected Unavailable on HeightSkew without auto-retry, got {v:?}"),
+        Err(status) => status,
+    };
+    assert_eq!(skew_err.code(), Code::Unavailable);
+    let c0_attempt1 = s0.recorded_calls();
+    let c1_attempt1 = s1.recorded_calls();
+    assert_eq!(
+        c0_attempt1.len(),
+        decoy_count + 1,
+        "privacy mode MUST NOT auto-retry HeightSkew"
+    );
+    assert_eq!(c1_attempt1.len(), decoy_count + 1);
+    let a0_set0: BTreeSet<Digest> = c0_attempt1
+        .iter()
+        .filter_map(|r| r.selector_first_name)
+        .collect();
+
+    // Poll 2 (separate caller-scheduled poll): upstreams now agree on height 17, decoys still fail
+    // with INTERNAL -> succeeds with exact same sticky cohort!
+    s0.start_recording();
+    s1.start_recording();
     let resp = must(
         client
             .wallet_get_balance(pb_pub::WalletGetBalanceRequest {
@@ -1193,23 +1174,18 @@ async fn decoy_fault_isolation_real_divergence_and_height_skew_retry_preserve_st
                 page: None,
             })
             .await,
-        "skew retry + decoy fault isolation",
+        "subsequent caller poll + decoy fault isolation",
     )
     .into_inner();
     assert!(matches!(
         resp.result,
         Some(pb_pub::wallet_get_balance_response::Result::Balance(_))
     ));
-    // Two attempts -> 2 * (decoy_count + 1) calls per upstream, with identical sticky set on both attempts!
-    let c0 = s0.recorded_calls();
-    let c1 = s1.recorded_calls();
-    assert_eq!(c0.len(), 2 * (decoy_count + 1));
-    assert_eq!(c1.len(), 2 * (decoy_count + 1));
-    let a0_set0: BTreeSet<Digest> = c0[..decoy_count + 1]
-        .iter()
-        .filter_map(|r| r.selector_first_name)
-        .collect();
-    let a1_set0: BTreeSet<Digest> = c0[decoy_count + 1..]
+    let c0_attempt2 = s0.recorded_calls();
+    let c1_attempt2 = s1.recorded_calls();
+    assert_eq!(c0_attempt2.len(), decoy_count + 1);
+    assert_eq!(c1_attempt2.len(), decoy_count + 1);
+    let a1_set0: BTreeSet<Digest> = c0_attempt2
         .iter()
         .filter_map(|r| r.selector_first_name)
         .collect();

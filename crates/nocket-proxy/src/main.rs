@@ -266,7 +266,7 @@ enum Command {
         /// Loopback listen address (`127.0.0.1:<port>` or `[::1]:<port>`).
         #[arg(long, default_value = DEFAULT_LISTEN_ADDR)]
         listen: String,
-        /// Number of sticky real-UTXO decoy queries per `WalletGetBalance` page-1 call (`0..=15`; `0` disables privacy cover).
+        /// Number of sticky real-UTXO decoy queries per `WalletGetBalance` call (`0..=15`; `0` disables privacy cover).
         #[arg(long = "privacy-decoys", default_value_t = DEFAULT_PRIVACY_DECOYS)]
         privacy_decoys: usize,
         /// Maximum CSPRNG-uniform per-slot jitter delay in milliseconds (`0..=2000`; defaults to `150` when `--privacy-decoys > 0`).

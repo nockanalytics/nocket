@@ -125,6 +125,11 @@ class PackageWebBundleTests(unittest.TestCase):
             mac_prefix + b"alice/.cargo/registry/src/foo.rs",
             b"/" + b"home" + b"/runner/.cargo/git/checkouts/bar.rs",
             b"C:\\" + b"Users" + b"\\alice\\.cargo\\registry\\baz.rs",
+            b"/root/src/lib.rs",
+            b"/tmp/build/out.rs",
+            b"/private/var/folders/xx/foo.rs",
+            b"/private/tmp/stage/bar.rs",
+            b"/var/folders/ab/cd/T/baz.rs",
             b"/opt/custom/.cargo/registry/src/qux.rs",
             b"/opt/custom/.rustup/toolchains/stable/lib.rs",
         ):
@@ -133,7 +138,15 @@ class PackageWebBundleTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unremapped host path prefix"):
                 pwb.build_bundle(tainted, str(self.fake_cli), self.root / "out_tainted")
 
-        # verify_bundle also refuses a bundle whose manifest hashes match a tainted .wasm
+        # Remapped crate paths containing `/src/private/` (e.g. serde-1.0.230) MUST be allowed.
+        clean_serde = self.root / "clean_serde.wasm"
+        clean_serde.write_bytes(
+            pwb.WASM_MAGIC + b"\x00/cargo/registry/src/serde-1.0.230/src/private/de.rs\x00"
+        )
+        pwb.build_bundle(clean_serde, str(self.fake_cli), self.root / "out_clean_serde")
+        pwb.verify_bundle(self.root / "out_clean_serde")
+
+        # verify_bundle also refuses a bundle whose manifest hashes match a tainted .wasm or .js
         out = self.root / "bundle_tainted_verify"
         pwb.build_bundle(self.fake_wasm, str(self.fake_cli), out)
         tainted_bytes = pwb.WASM_MAGIC + b"\x00" + mac_prefix + b"dev/project/src/lib.rs\x00"
@@ -149,6 +162,22 @@ class PackageWebBundleTests(unittest.TestCase):
         manifest_file.write_text(json.dumps(doc, sort_keys=True, indent=2) + "\n", encoding="utf-8")
         with self.assertRaisesRegex(ValueError, "unremapped host path prefix"):
             pwb.verify_bundle(out)
+
+        # Tainted generated nocket_wasm.js is also rejected by verify_bundle.
+        out_js = self.root / "bundle_tainted_js"
+        pwb.build_bundle(self.fake_wasm, str(self.fake_cli), out_js)
+        js_out = out_js / "nocket_wasm.js"
+        js_out.write_bytes(b"// " + mac_prefix + b"dev/glue.js\nexport default function() {}\n")
+        js_manifest = out_js / pwb.MANIFEST_FILENAME
+        js_doc = json.loads(js_manifest.read_text(encoding="utf-8"))
+        js_len, js_digest = pwb.sha256_file(js_out)
+        for entry in js_doc["files"]:
+            if entry["path"] == "nocket_wasm.js":
+                entry["byte_len"] = js_len
+                entry["sha256"] = js_digest
+        js_manifest.write_text(json.dumps(js_doc, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "unremapped host path prefix"):
+            pwb.verify_bundle(out_js)
 
 
 if __name__ == "__main__":

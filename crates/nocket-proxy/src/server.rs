@@ -177,6 +177,8 @@ pub fn driver_error_to_status(err: DriverError) -> Status {
             | QueryFailure::CursorSelectorMismatch(_) => Status::invalid_argument(msg),
             QueryFailure::SnapshotCursorMismatch { .. }
             | QueryFailure::CursorProgressViolation(_) => Status::aborted(msg),
+            QueryFailure::VerifiedHeaderMismatch { .. } => Status::data_loss(msg),
+            QueryFailure::StaleSnapshot { .. } => Status::failed_precondition(msg),
         },
         DriverError::ReducerRejected(reason) => match reason {
             ReducerError::TooManyInFlightRequests => Status::resource_exhausted(msg),
@@ -358,34 +360,28 @@ impl NockchainService for VerifyingProxyServer {
                     ));
                 };
 
-                if cursor.is_some() {
-                    let _permit = self.acquire_permit()?;
-                    let delay = coord
-                        .jitter_delay()
-                        .map_err(privacy_runtime_error_to_status)?;
-                    if !delay.is_zero() {
-                        tokio::time::sleep(delay).await;
+                if let Some(cid) = cursor {
+                    if !self.driver.has_balance_cursor(cid, selector) {
+                        return Err(Status::invalid_argument(
+                            "unknown, expired, or mismatched pagination cursor",
+                        ));
                     }
-                    self.driver
-                        .balance_page(selector, limit, max_bytes, cursor)
-                        .await
-                        .map_err(driver_error_to_status)?
-                } else {
-                    let cohorts = match coord.plan_balance_cover(real).await {
-                        BalanceCoverPlan::Covered(c) => c,
-                        BalanceCoverPlan::Unavailable(err) => {
-                            return Err(privacy_runtime_error_to_status(err));
-                        }
-                    };
-                    let _permit = self.acquire_permit()?;
-                    coord
-                        .execute_covered_balance(&self.driver, real, limit, max_bytes, &cohorts)
-                        .await
-                        .map_err(|err| match err {
-                            CoveredBalanceError::Privacy(p) => privacy_runtime_error_to_status(p),
-                            CoveredBalanceError::Driver(d) => driver_error_to_status(d),
-                        })?
                 }
+
+                let cohorts = match coord.plan_balance_cover(real).await {
+                    BalanceCoverPlan::Covered(c) => c,
+                    BalanceCoverPlan::Unavailable(err) => {
+                        return Err(privacy_runtime_error_to_status(err));
+                    }
+                };
+                let _permit = self.acquire_permit()?;
+                coord
+                    .execute_covered_balance(&self.driver, real, limit, max_bytes, cursor, &cohorts)
+                    .await
+                    .map_err(|err| match err {
+                        CoveredBalanceError::Privacy(p) => privacy_runtime_error_to_status(p),
+                        CoveredBalanceError::Driver(d) => driver_error_to_status(d),
+                    })?
             }
         };
 
@@ -681,8 +677,6 @@ mod tests {
         park_blocks: Option<Arc<tokio::sync::Notify>>,
         blocks_arrived: Arc<std::sync::atomic::AtomicUsize>,
         block_lock_base: u64,
-        residue_mod: u64,
-        residue_rem: u64,
     }
 
     #[derive(Clone)]
@@ -762,13 +756,13 @@ mod tests {
                 result: Some(pb_pub::get_blocks_response::Result::Blocks(
                     pb_pub::BlocksData {
                         blocks: vec![pb_pub::BlockEntry {
-                            block_id: Some(encode_hash(test_digest(20_020))),
-                            height: 20,
-                            parent: Some(encode_hash(test_digest(20_019))),
+                            block_id: Some(encode_hash(test_digest(20_063))),
+                            height: 63,
+                            parent: Some(encode_hash(test_digest(20_062))),
                             timestamp: 1_750_000_000,
                             tx_ids: Vec::new(),
                         }],
-                        current_height: 20,
+                        current_height: 63,
                         page: Some(v1::PageResponse {
                             next_page_token: String::new(),
                         }),
@@ -787,9 +781,6 @@ mod tests {
                 Some(pb_pub::get_block_details_request::Selector::Height(h)) => h,
                 _ => return Err(Status::invalid_argument("height")),
             };
-            if height % self.0.residue_mod != self.0.residue_rem {
-                return Err(Status::not_found("wrong residue"));
-            }
             let lock = test_digest(self.0.block_lock_base + height);
             let raw_num = vec![100u8];
             Ok(Response::new(pb_pub::GetBlockDetailsResponse {
@@ -905,8 +896,6 @@ mod tests {
                 park_blocks: None,
                 blocks_arrived: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 block_lock_base: 100,
-                residue_mod: 2,
-                residue_rem: 0,
             });
             let m1 = Arc::new(InCrateMockState {
                 real,
@@ -917,8 +906,6 @@ mod tests {
                 park_blocks: None,
                 blocks_arrived: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 block_lock_base: 500,
-                residue_mod: 2,
-                residue_rem: 1,
             });
             let (addr0, stop0, h0) = spawn_in_crate_mock(Arc::clone(&m0)).await;
             let (addr1, stop1, h1) = spawn_in_crate_mock(Arc::clone(&m1)).await;
@@ -1011,8 +998,6 @@ mod tests {
                 park_blocks: None,
                 blocks_arrived: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
                 block_lock_base: 100,
-                residue_mod: 1,
-                residue_rem: 0,
             });
             let (addr0, stop0, h0) = spawn_in_crate_mock(Arc::clone(&m0)).await;
             let vcfg = match crate::config::VaneConfig::new(
@@ -1091,8 +1076,6 @@ mod tests {
             park_blocks: Some(Arc::clone(&gate)),
             blocks_arrived: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             block_lock_base: 1_000,
-            residue_mod: 2,
-            residue_rem: 0,
         });
         let m1 = Arc::new(InCrateMockState {
             real,
@@ -1103,8 +1086,6 @@ mod tests {
             park_blocks: Some(Arc::clone(&gate)),
             blocks_arrived: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             block_lock_base: 2_000,
-            residue_mod: 2,
-            residue_rem: 1,
         });
         let (addr0, stop0, h0) = spawn_in_crate_mock(Arc::clone(&m0)).await;
         let (addr1, stop1, h1) = spawn_in_crate_mock(Arc::clone(&m1)).await;

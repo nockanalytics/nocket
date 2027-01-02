@@ -120,6 +120,26 @@ impl BigNum {
         Self(raw[..end].to_vec())
     }
 
+    /// Whether this canonical `BigNum` equals zero (`[0x00]`).
+    pub fn is_zero(&self) -> bool {
+        self.0.len() == 1 && self.0[0] == 0
+    }
+
+    /// Zero-alloc exact unsigned comparison of `lhs * lhs_mul` vs `rhs * rhs_mul` using fixed
+    /// stack buffers (`MAX_BIGNUM_BYTES + 8 = 72` bytes — immune to `MAX_BIGNUM_BYTES` overflow).
+    pub(crate) fn cmp_scaled_u64(lhs: &Self, lhs_mul: u64, rhs: &Self, rhs_mul: u64) -> Ordering {
+        let a = mul_bytes_u64_stack(&lhs.0, lhs_mul);
+        let b = mul_bytes_u64_stack(&rhs.0, rhs_mul);
+        let mut i = a.len();
+        while i > 0 {
+            i -= 1;
+            if a[i] != b[i] {
+                return a[i].cmp(&b[i]);
+            }
+        }
+        Ordering::Equal
+    }
+
     /// Canonical trimmed little-endian bytes.
     pub fn as_le_bytes(&self) -> &[u8] {
         &self.0
@@ -339,6 +359,9 @@ pub(crate) fn shape_work_factor_for(
 /// Canonical `%ai-pow` block work credit (`hoon/common/tx-engine.hoon:402-449`):
 /// `max(1, floor(2^256 / (exchange_rate(height) * (target + 1))))`.
 fn ai_pow_block_work(height: u64, target: &Target) -> Result<Work, VerifyError> {
+    if target.as_bignum().is_zero() {
+        return Err(VerifyError::TargetIsZero);
+    }
     let target_le = target.to_ai_pow_u256_le()?;
     let exchange_rate = epoch_for_height(height).rules.exchange_rate;
 
@@ -407,6 +430,9 @@ fn ai_pow_block_work(height: u64, target: &Target) -> Result<Work, VerifyError> 
 /// Canonical ZkPow block work credit (`hoon/common/tx-engine-0.hoon:765-770`):
 /// `max(1, floor(MAX_TIP5_ATOM / (target + 1)))`, refusing `target > MAX_TIP5_ATOM`.
 fn zk_block_work(target: &Target) -> Result<Work, VerifyError> {
+    if target.as_bignum().is_zero() {
+        return Err(VerifyError::TargetIsZero);
+    }
     let max_bn = BigNum::from_u320_le_trimmed(&MAX_TIP5_ATOM);
     if target.as_bignum() > &max_bn {
         return Err(VerifyError::TargetAboveMax);
@@ -468,6 +494,28 @@ pub fn block_work(height: u64, pow_kind: ProofKind, target: &Target) -> Result<W
     } else {
         ai_pow_block_work(height, target)
     }
+}
+
+fn mul_bytes_u64_stack(bytes: &[u8], factor: u64) -> [u8; MAX_BIGNUM_BYTES + 8] {
+    let mut out = [0u8; MAX_BIGNUM_BYTES + 8];
+    if factor == 0 {
+        return out;
+    }
+    let mut carry: u128 = 0;
+    let f = u128::from(factor);
+    let len = bytes.len().min(MAX_BIGNUM_BYTES);
+    for (i, &b) in bytes[..len].iter().enumerate() {
+        let prod = u128::from(b) * f + carry;
+        out[i] = (prod & 0xff) as u8;
+        carry = prod >> 8;
+    }
+    let mut idx = len;
+    while carry != 0 && idx < out.len() {
+        out[idx] = (carry & 0xff) as u8;
+        carry >>= 8;
+        idx += 1;
+    }
+    out
 }
 
 fn ge_limbs(rem: &[u32; 12], denom: &[u32; 11]) -> bool {

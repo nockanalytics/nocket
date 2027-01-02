@@ -4,6 +4,7 @@
 //! collapses `common/v1` and `common/v2` shapes into single domain nouns, and fails closed
 //! on every missing, out-of-range, non-canonical, inconsistent, duplicate, or oversized field.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -19,12 +20,12 @@ use crate::rpc::{
     TimeLockIntent, TimeLockRangeAbsolute, TimeLockRangeRelative, TxBlockRef, TxDetails,
     TxDetailsPayload, TxInputV0, TxInputV1, TxLookup, TxOutput, MAX_BIGNUM_TEXT_BYTES,
     MAX_BLOCKS_PER_PAGE, MAX_COINBASE_ENTRIES, MAX_ERROR_TEXT_BYTES, MAX_LOCK_PUBKEYS,
-    MAX_LOCK_SUMMARY_BYTES, MAX_NOTES_PER_PAGE, MAX_NOTE_DATA_BLOB_BYTES,
+    MAX_LOCK_SUMMARY_BYTES, MAX_MERKLE_PATH_LEN, MAX_NOTES_PER_PAGE, MAX_NOTE_DATA_BLOB_BYTES,
     MAX_NOTE_DATA_ENTRIES_PER_NOTE, MAX_NOTE_DATA_KEY_BYTES, MAX_NOTE_TEXT_BYTES,
-    MAX_PAGE_MSG_BYTES, MAX_PAGE_TOKEN_BYTES, MAX_RAW_TX_BYTES, MAX_RPC_REPLY_BYTES,
-    MAX_TOTAL_NOTE_DATA_BYTES_PER_PAGE, MAX_TOTAL_NOTE_DATA_ENTRIES_PER_PAGE,
-    MAX_TOTAL_TX_IDS_PER_BLOCKS_PAGE, MAX_TXS_PER_BLOCK, MAX_TX_IO, MAX_WIRE_DEPTH,
-    MAX_WIRE_FIELDS,
+    MAX_PAGE_MSG_BYTES, MAX_PAGE_TOKEN_BYTES, MAX_RAW_TX_AUX_ENTRIES, MAX_RAW_TX_BYTES,
+    MAX_RPC_REPLY_BYTES, MAX_TOTAL_LOCK_PUBKEYS_PER_PAGE, MAX_TOTAL_NOTE_DATA_BYTES_PER_PAGE,
+    MAX_TOTAL_NOTE_DATA_ENTRIES_PER_PAGE, MAX_TOTAL_TX_IDS_PER_BLOCKS_PAGE, MAX_TXS_PER_BLOCK,
+    MAX_TX_IO, MAX_WIRE_DEPTH, MAX_WIRE_FIELDS,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -254,17 +255,196 @@ fn read_varint(bytes: &[u8], pos: &mut usize, end: usize) -> Result<u64, MoldErr
     Err(MoldError::WireDecode)
 }
 
+#[derive(Default)]
+struct PrescanCounters {
+    balance_notes: usize,
+    total_lock_pubkeys: usize,
+    total_note_data_entries: usize,
+    blocks: usize,
+    blocks_total_tx_ids: usize,
+    block_details_tx_ids: usize,
+    coinbase_entries: usize,
+    tx_inputs: usize,
+    tx_outputs: usize,
+    raw_tx_spends: usize,
+    raw_tx_seeds: usize,
+    raw_tx_sig_entries: usize,
+    raw_tx_pkh_sig_entries: usize,
+    raw_tx_hax_preimages: usize,
+    raw_tx_primitives: usize,
+    raw_tx_pkh_hashes: usize,
+    raw_tx_hax_hashes: usize,
+    raw_tx_merkle_path: usize,
+}
+
+impl PrescanCounters {
+    fn bump(counter: &mut usize, limit: usize, field: &'static str) -> Result<(), MoldError> {
+        *counter += 1;
+        if *counter > limit {
+            return Err(MoldError::TooManyEntries(field));
+        }
+        Ok(())
+    }
+
+    fn record_repeated(
+        &mut self,
+        frame: ProtoFrame,
+        field_num: u64,
+        local_count: &mut usize,
+    ) -> Result<(), MoldError> {
+        match (frame, field_num) {
+            (ProtoFrame::Balance, 1) => {
+                Self::bump(&mut self.balance_notes, MAX_NOTES_PER_PAGE, "balance.notes")
+            }
+            (ProtoFrame::Lock, 2) => {
+                Self::bump(
+                    local_count,
+                    MAX_LOCK_PUBKEYS,
+                    "note.v0.lock.schnorr_pubkeys",
+                )?;
+                Self::bump(
+                    &mut self.total_lock_pubkeys,
+                    MAX_TOTAL_LOCK_PUBKEYS_PER_PAGE,
+                    "note.v0.lock.schnorr_pubkeys",
+                )
+            }
+            (ProtoFrame::NoteData, 1) => {
+                Self::bump(
+                    local_count,
+                    MAX_NOTE_DATA_ENTRIES_PER_NOTE,
+                    "note.v1.note_data.entries",
+                )?;
+                Self::bump(
+                    &mut self.total_note_data_entries,
+                    MAX_TOTAL_NOTE_DATA_ENTRIES_PER_PAGE,
+                    "balance.note_data.entries",
+                )
+            }
+            (ProtoFrame::BlocksData, 1) => {
+                Self::bump(&mut self.blocks, MAX_BLOCKS_PER_PAGE, "blocks.blocks")
+            }
+            (ProtoFrame::BlockEntry, 5) => {
+                Self::bump(local_count, MAX_TXS_PER_BLOCK, "block_entry.tx_ids")?;
+                Self::bump(
+                    &mut self.blocks_total_tx_ids,
+                    MAX_TOTAL_TX_IDS_PER_BLOCKS_PAGE,
+                    "blocks.tx_ids",
+                )
+            }
+            (ProtoFrame::BlockDetails, 9) => Self::bump(
+                &mut self.block_details_tx_ids,
+                MAX_TXS_PER_BLOCK,
+                "block_details.tx_ids",
+            ),
+            (ProtoFrame::CoinbaseSplitV0, 1) => Self::bump(
+                &mut self.coinbase_entries,
+                MAX_COINBASE_ENTRIES,
+                "coinbase.v0.entries",
+            ),
+            (ProtoFrame::CoinbaseSplitV1, 1) => Self::bump(
+                &mut self.coinbase_entries,
+                MAX_COINBASE_ENTRIES,
+                "coinbase.v1.entries",
+            ),
+            (ProtoFrame::TransactionDetails, 10) => {
+                Self::bump(&mut self.tx_inputs, MAX_TX_IO, "tx_details.inputs")
+            }
+            (ProtoFrame::TransactionDetails, 11) => {
+                Self::bump(&mut self.tx_outputs, MAX_TX_IO, "tx_details.outputs")
+            }
+            (ProtoFrame::RawTransaction, 3) => {
+                Self::bump(&mut self.raw_tx_spends, MAX_TX_IO, "raw_tx.spends")
+            }
+            (ProtoFrame::LegacySpend | ProtoFrame::WitnessSpend, 2) => Self::bump(
+                &mut self.raw_tx_seeds,
+                MAX_RAW_TX_AUX_ENTRIES,
+                "raw_tx.spend.seeds",
+            ),
+            (ProtoFrame::Signature, 1) => {
+                Self::bump(local_count, MAX_LOCK_PUBKEYS, "raw_tx.signature.entries")?;
+                Self::bump(
+                    &mut self.raw_tx_sig_entries,
+                    MAX_RAW_TX_AUX_ENTRIES,
+                    "raw_tx.signature.entries",
+                )
+            }
+            (ProtoFrame::PkhSignature, 1) => {
+                Self::bump(
+                    local_count,
+                    MAX_LOCK_PUBKEYS,
+                    "raw_tx.pkh_signature.entries",
+                )?;
+                Self::bump(
+                    &mut self.raw_tx_pkh_sig_entries,
+                    MAX_RAW_TX_AUX_ENTRIES,
+                    "raw_tx.pkh_signature.entries",
+                )
+            }
+            (ProtoFrame::Witness, 3) => {
+                Self::bump(local_count, MAX_LOCK_PUBKEYS, "raw_tx.witness.hax")?;
+                Self::bump(
+                    &mut self.raw_tx_hax_preimages,
+                    MAX_RAW_TX_AUX_ENTRIES,
+                    "raw_tx.witness.hax",
+                )
+            }
+            (ProtoFrame::SpendCondition, 1) => {
+                Self::bump(
+                    local_count,
+                    MAX_LOCK_PUBKEYS,
+                    "raw_tx.spend_condition.primitives",
+                )?;
+                Self::bump(
+                    &mut self.raw_tx_primitives,
+                    MAX_RAW_TX_AUX_ENTRIES,
+                    "raw_tx.spend_condition.primitives",
+                )
+            }
+            (ProtoFrame::PkhLock, 2) => {
+                Self::bump(local_count, MAX_LOCK_PUBKEYS, "raw_tx.pkh_lock.hashes")?;
+                Self::bump(
+                    &mut self.raw_tx_pkh_hashes,
+                    MAX_RAW_TX_AUX_ENTRIES,
+                    "raw_tx.pkh_lock.hashes",
+                )
+            }
+            (ProtoFrame::HaxLock, 1) => {
+                Self::bump(local_count, MAX_LOCK_PUBKEYS, "raw_tx.hax_lock.hashes")?;
+                Self::bump(
+                    &mut self.raw_tx_hax_hashes,
+                    MAX_RAW_TX_AUX_ENTRIES,
+                    "raw_tx.hax_lock.hashes",
+                )
+            }
+            (ProtoFrame::MerkleProof, 2) => {
+                Self::bump(local_count, MAX_MERKLE_PATH_LEN, "raw_tx.merkle_proof.path")?;
+                Self::bump(
+                    &mut self.raw_tx_merkle_path,
+                    MAX_RAW_TX_AUX_ENTRIES,
+                    "raw_tx.merkle_proof.path",
+                )
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 /// Zero-recursion, schema-aware protobuf pre-scanner run BEFORE `prost::Message::decode`.
+///
+/// Enforces payload size, nesting depth, total field budget, strict submessage wire types,
+/// per-frame repeated field caps, and response-wide cumulative caps (immune to protobuf
+/// singular-submessage merge splitting and `oneof` toggling).
 fn prescan_wire(root: ProtoFrame, bytes: &[u8]) -> Result<(), MoldError> {
     if bytes.len() > MAX_RPC_REPLY_BYTES {
         return Err(MoldError::PayloadTooLarge);
     }
 
     let mut stack = Vec::with_capacity(16);
-    stack.push((root, 0usize, bytes.len(), 1usize));
+    stack.push((root, 0usize, bytes.len(), 1usize, 0usize));
     let mut field_count = 0usize;
+    let mut counters = PrescanCounters::default();
 
-    while let Some((frame, mut pos, end, depth)) = stack.pop() {
+    while let Some((frame, mut pos, end, depth, mut local_count)) = stack.pop() {
         while pos < end {
             let tag = read_varint(bytes, &mut pos, end)?;
             let field_num = tag >> 3;
@@ -275,6 +455,11 @@ fn prescan_wire(root: ProtoFrame, bytes: &[u8]) -> Result<(), MoldError> {
             field_count += 1;
             if field_count > MAX_WIRE_FIELDS {
                 return Err(MoldError::TooManyEntries("wire_fields"));
+            }
+
+            let expected_submessage = submessage_frame(frame, field_num);
+            if expected_submessage.is_some() && wire_type != 2 {
+                return Err(MoldError::WireDecode);
             }
 
             match wire_type {
@@ -300,15 +485,16 @@ fn prescan_wire(root: ProtoFrame, bytes: &[u8]) -> Result<(), MoldError> {
                         .checked_add(len)
                         .filter(|&p| p <= end)
                         .ok_or(MoldError::WireDecode)?;
-                    if let Some(child_frame) = submessage_frame(frame, field_num) {
+                    counters.record_repeated(frame, field_num, &mut local_count)?;
+                    if let Some(child_frame) = expected_submessage {
                         let next_depth = depth + 1;
                         if next_depth > MAX_WIRE_DEPTH {
                             return Err(MoldError::WireDecode);
                         }
                         if child_end < end {
-                            stack.push((frame, child_end, end, depth));
+                            stack.push((frame, child_end, end, depth, local_count));
                         }
-                        stack.push((child_frame, pos, child_end, next_depth));
+                        stack.push((child_frame, pos, child_end, next_depth, 0));
                         break;
                     }
                     pos = child_end;
@@ -1455,7 +1641,7 @@ pub(crate) fn encode_note_v2_proto(note: &Note) -> Result<Vec<u8>, MoldError> {
                     }),
                 });
             }
-            pb_v2::note::NoteVersion::Legacy(pb_v1::Note {
+            pb_v2::note::NoteVersion::Legacy(Box::new(pb_v1::Note {
                 origin_page: Some(pb_v1::BlockHeight {
                     value: note.origin_page,
                 }),
@@ -1471,7 +1657,7 @@ pub(crate) fn encode_note_v2_proto(note: &Note) -> Result<Vec<u8>, MoldError> {
                 }),
                 assets: Some(pb_v1::Nicks { value: note.assets }),
                 version: Some(pb_v1::NoteVersion { value: 0 }),
-            })
+            }))
         }
         NotePayload::V1 { note_data } => {
             if note_data.len() > MAX_NOTE_DATA_ENTRIES_PER_NOTE {

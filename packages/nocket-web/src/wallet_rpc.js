@@ -24,6 +24,8 @@ import {
 export const MAX_PRIVACY_DECOYS = 15;
 export const MAX_PRIVACY_JITTER_MS = 2_000;
 export const MAX_STATIC_DECOY_POOL_SIZE = 1_024;
+export const MAX_WALLET_COHORT_IDENTITIES = 64;
+export const MAX_CACHED_IDENTITY_COHORTS = 1_024;
 export const DEFAULT_MAX_SKEW_RETRIES = 3;
 export const MAX_SKEW_RETRIES = 5;
 export const SKEW_RETRY_BACKOFF_MS = 300;
@@ -31,6 +33,7 @@ export const MIN_RPC_TIMEOUT_MS = 1_000;
 export const MAX_RPC_TIMEOUT_MS = 120_000;
 
 const COHORT_DOMAIN_BYTES = new TextEncoder().encode("nocket.web.decoy-cohort.v1");
+const PARTITION_DOMAIN_BYTES = new TextEncoder().encode("nocket.web.decoy-partition.v1");
 const UTF8_ENCODER = new TextEncoder();
 const UINT32_MOD = 0x1_0000_0000;
 
@@ -43,7 +46,13 @@ const CONFIG_ALLOWED_KEYS = new Set([
   "maxSkewRetries",
 ]);
 const PRIVACY_OFF_KEYS = new Set(["mode"]);
-const PRIVACY_STATIC_POOL_KEYS = new Set(["mode", "decoys", "jitterMs", "decoyPool"]);
+const PRIVACY_STATIC_POOL_ALLOWED_KEYS = new Set([
+  "mode",
+  "decoys",
+  "jitterMs",
+  "decoyPool",
+  "walletIdentities",
+]);
 
 const BALANCE_PAGE_KEYS = new Set([
   "height",
@@ -268,17 +277,6 @@ export function parseWalletRpcConfig(raw, limits) {
     );
   }
 
-  const maxSkewRetries =
-    raw.maxSkewRetries === undefined
-      ? DEFAULT_MAX_SKEW_RETRIES
-      : parseSafeNonNegInt(raw.maxSkewRetries, "invalid_wallet_rpc_config", "maxSkewRetries");
-  if (maxSkewRetries > MAX_SKEW_RETRIES) {
-    throw new PackMoldError(
-      "invalid_wallet_rpc_config",
-      `maxSkewRetries exceeds ${MAX_SKEW_RETRIES}`
-    );
-  }
-
   if (!isPlainObject(raw.privacy)) {
     throw new PackMoldError(
       "invalid_wallet_rpc_config",
@@ -290,12 +288,24 @@ export function parseWalletRpcConfig(raw, limits) {
     assertExactOwnKeys(raw.privacy, PRIVACY_OFF_KEYS, "invalid_wallet_rpc_config", "privacy");
     privacy = Object.freeze({ mode: "off" });
   } else if (raw.privacy.mode === "static_pool") {
-    assertExactOwnKeys(
-      raw.privacy,
-      PRIVACY_STATIC_POOL_KEYS,
-      "invalid_wallet_rpc_config",
-      "privacy"
-    );
+    for (const key of Object.keys(raw.privacy)) {
+      if (!PRIVACY_STATIC_POOL_ALLOWED_KEYS.has(key)) {
+        throw new PackMoldError(
+          "invalid_wallet_rpc_config",
+          `unexpected privacy config key: ${key}`
+        );
+      }
+    }
+    if (
+      !Object.prototype.hasOwnProperty.call(raw.privacy, "decoys") ||
+      !Object.prototype.hasOwnProperty.call(raw.privacy, "jitterMs") ||
+      !Object.prototype.hasOwnProperty.call(raw.privacy, "decoyPool")
+    ) {
+      throw new PackMoldError(
+        "invalid_wallet_rpc_config",
+        "static_pool privacy requires decoys, jitterMs, and decoyPool"
+      );
+    }
     const decoys = parsePositiveSafeInt(
       raw.privacy.decoys,
       "invalid_wallet_rpc_config",
@@ -359,17 +369,97 @@ export function parseWalletRpcConfig(raw, limits) {
       seenDecoys.add(digest);
       decoyPool.push(digest);
     }
-    privacy = Object.freeze({
+
+    let walletIdentities;
+    if (raw.privacy.walletIdentities !== undefined) {
+      if (!Array.isArray(raw.privacy.walletIdentities) || raw.privacy.walletIdentities.length === 0) {
+        throw new PackMoldError(
+          "invalid_wallet_rpc_config",
+          "privacy.walletIdentities must be a non-empty array when provided"
+        );
+      }
+      if (raw.privacy.walletIdentities.length > MAX_WALLET_COHORT_IDENTITIES) {
+        throw new PackMoldError(
+          "invalid_wallet_rpc_config",
+          `privacy.walletIdentities exceeds ${MAX_WALLET_COHORT_IDENTITIES}`
+        );
+      }
+      const parsedIds = [];
+      const seenIds = new Set();
+      for (let i = 0; i < raw.privacy.walletIdentities.length; i += 1) {
+        let digest;
+        try {
+          digest = parseBase58Digest(
+            raw.privacy.walletIdentities[i],
+            limits.maxBase58Len,
+            "invalid_wallet_rpc_config",
+            `privacy.walletIdentities[${i}]`
+          );
+        } catch {
+          throw new PackMoldError(
+            "invalid_wallet_rpc_config",
+            `privacy.walletIdentities[${i}] is not a valid base58 digest`
+          );
+        }
+        if (seenIds.has(digest)) {
+          throw new PackMoldError(
+            "invalid_wallet_rpc_config",
+            `duplicate entry in privacy.walletIdentities at index ${i}`
+          );
+        }
+        seenIds.add(digest);
+        parsedIds.push(digest);
+      }
+      const eligibleCount = decoyPool.filter((d) => !seenIds.has(d)).length;
+      if (eligibleCount < decoys + 1) {
+        throw new PackMoldError(
+          "invalid_wallet_rpc_config",
+          "privacy.decoyPool has insufficient digests after excluding walletIdentities"
+        );
+      }
+      walletIdentities = Object.freeze(parsedIds);
+    }
+
+    const privacyObj = {
       mode: "static_pool",
       decoys,
       jitterMs,
       decoyPool: Object.freeze(decoyPool),
-    });
+    };
+    if (walletIdentities !== undefined) {
+      privacyObj.walletIdentities = walletIdentities;
+    }
+    privacy = Object.freeze(privacyObj);
   } else {
     throw new PackMoldError(
       "invalid_wallet_rpc_config",
       "privacy.mode must be 'off' or 'static_pool'"
     );
+  }
+
+  let maxSkewRetries;
+  if (privacy.mode === "static_pool") {
+    maxSkewRetries =
+      raw.maxSkewRetries === undefined
+        ? 0
+        : parseSafeNonNegInt(raw.maxSkewRetries, "invalid_wallet_rpc_config", "maxSkewRetries");
+    if (maxSkewRetries > 0) {
+      throw new PackMoldError(
+        "invalid_wallet_rpc_config",
+        "maxSkewRetries must be 0 when privacy mode is active"
+      );
+    }
+  } else {
+    maxSkewRetries =
+      raw.maxSkewRetries === undefined
+        ? DEFAULT_MAX_SKEW_RETRIES
+        : parseSafeNonNegInt(raw.maxSkewRetries, "invalid_wallet_rpc_config", "maxSkewRetries");
+    if (maxSkewRetries > MAX_SKEW_RETRIES) {
+      throw new PackMoldError(
+        "invalid_wallet_rpc_config",
+        `maxSkewRetries exceeds ${MAX_SKEW_RETRIES}`
+      );
+    }
   }
 
   return Object.freeze({
@@ -766,11 +856,93 @@ async function cohortRankDigest(cryptoImpl, sessionSalt, upstreamIndex, realByte
   return new Uint8Array(digestBuf);
 }
 
+async function partitionRankDigest(cryptoImpl, sessionSalt, upstreamIndex, candBytes) {
+  const totalLen = PARTITION_DOMAIN_BYTES.byteLength + 32 + 2 + candBytes.byteLength;
+  const buf = new Uint8Array(totalLen);
+  let off = 0;
+  buf.set(PARTITION_DOMAIN_BYTES, off);
+  off += PARTITION_DOMAIN_BYTES.byteLength;
+  buf.set(sessionSalt, off);
+  off += 32;
+  buf[off] = (upstreamIndex >> 8) & 0xff;
+  buf[off + 1] = upstreamIndex & 0xff;
+  off += 2;
+  buf.set(candBytes, off);
+  const digestBuf = await cryptoImpl.subtle.digest("SHA-256", buf);
+  return new Uint8Array(digestBuf);
+}
+
 function drawInclusiveJitter(cryptoImpl, maxJitterMs) {
   if (maxJitterMs === 0) {
     return 0;
   }
   return uniformBelow(cryptoImpl, maxJitterMs + 1);
+}
+
+function compareRankEntries(a, b) {
+  const cmp = compareBytesLex(a.score, b.score);
+  if (cmp !== 0) {
+    return cmp;
+  }
+  return a.firstName < b.firstName ? -1 : a.firstName > b.firstName ? 1 : 0;
+}
+
+async function rankCandidatesForReal(cryptoImpl, sessionSalt, upstreamIdx, realFirstName, candidates) {
+  const realBytes = UTF8_ENCODER.encode(realFirstName);
+  const ranked = [];
+  for (let cIdx = 0; cIdx < candidates.length; cIdx += 1) {
+    const score = await cohortRankDigest(
+      cryptoImpl,
+      sessionSalt,
+      upstreamIdx,
+      realBytes,
+      UTF8_ENCODER.encode(candidates[cIdx])
+    );
+    ranked.push({ firstName: candidates[cIdx], score });
+  }
+  ranked.sort(compareRankEntries);
+  return ranked.map((entry) => entry.firstName);
+}
+
+async function permutePoolForUpstream(cryptoImpl, sessionSalt, upstreamIdx, eligiblePool) {
+  const ranked = [];
+  for (let cIdx = 0; cIdx < eligiblePool.length; cIdx += 1) {
+    const score = await partitionRankDigest(
+      cryptoImpl,
+      sessionSalt,
+      upstreamIdx,
+      UTF8_ENCODER.encode(eligiblePool[cIdx])
+    );
+    ranked.push({ firstName: eligiblePool[cIdx], score });
+  }
+  ranked.sort(compareRankEntries);
+  return ranked.map((entry) => entry.firstName);
+}
+
+/**
+ * Single-owner pure shuffled+jittered slot builder shared by page 1 and continuation pages (`page 2+`).
+ */
+function buildShuffledSlotsForUpstream(realFirstName, decoyList, jitterMs, cryptoImpl) {
+  const slots = [{ firstName: realFirstName, isReal: true }];
+  for (let k = 0; k < decoyList.length; k += 1) {
+    slots.push({ firstName: decoyList[k], isReal: false });
+  }
+  // Unbiased CSPRNG Fisher-Yates shuffle.
+  for (let i = slots.length - 1; i >= 1; i -= 1) {
+    const j = uniformBelow(cryptoImpl, i + 1);
+    const tmp = slots[i];
+    slots[i] = slots[j];
+    slots[j] = tmp;
+  }
+  return Object.freeze(
+    slots.map((slot) =>
+      Object.freeze({
+        firstName: slot.firstName,
+        isReal: slot.isReal,
+        jitterMs: drawInclusiveJitter(cryptoImpl, jitterMs),
+      })
+    )
+  );
 }
 
 /**
@@ -818,7 +990,13 @@ export async function buildBalanceAttemptSchedule({
     throw new PackMoldError("invalid_crypto", "crypto.subtle.digest is required");
   }
 
-  const candidates = privacy.decoyPool.filter((cand) => cand !== realFirstName);
+  const walletIdentities = Array.isArray(privacy.walletIdentities) ? privacy.walletIdentities : null;
+  const walletIdSet = walletIdentities !== null ? new Set(walletIdentities) : null;
+  const eligiblePool =
+    walletIdSet !== null
+      ? privacy.decoyPool.filter((cand) => !walletIdSet.has(cand))
+      : privacy.decoyPool;
+  const candidates = eligiblePool.filter((cand) => cand !== realFirstName);
   if (candidates.length < privacy.decoys) {
     throw new PackMoldError(
       "insufficient_decoy_pool",
@@ -826,51 +1004,36 @@ export async function buildBalanceAttemptSchedule({
     );
   }
 
-  const realBytes = UTF8_ENCODER.encode(realFirstName);
-  const candBytesList = candidates.map((c) => UTF8_ENCODER.encode(c));
+  const identityIdx = walletIdentities !== null ? walletIdentities.indexOf(realFirstName) : -1;
+  const capacity = Math.floor(eligiblePool.length / privacy.decoys);
   const perUpstream = [];
 
   for (let upstreamIdx = 0; upstreamIdx < upstreamCount; upstreamIdx += 1) {
-    const ranked = [];
-    for (let cIdx = 0; cIdx < candidates.length; cIdx += 1) {
-      const score = await cohortRankDigest(
+    let selectedDecoys;
+    if (identityIdx >= 0 && identityIdx < capacity) {
+      const permuted = await permutePoolForUpstream(
         cryptoImpl,
         sessionSalt,
         upstreamIdx,
-        realBytes,
-        candBytesList[cIdx]
+        eligiblePool
       );
-      ranked.push({ firstName: candidates[cIdx], score });
+      selectedDecoys = permuted.slice(
+        identityIdx * privacy.decoys,
+        (identityIdx + 1) * privacy.decoys
+      );
+    } else {
+      const ranked = await rankCandidatesForReal(
+        cryptoImpl,
+        sessionSalt,
+        upstreamIdx,
+        realFirstName,
+        candidates
+      );
+      selectedDecoys = ranked.slice(0, privacy.decoys);
     }
-    ranked.sort((a, b) => {
-      const cmp = compareBytesLex(a.score, b.score);
-      if (cmp !== 0) {
-        return cmp;
-      }
-      return a.firstName < b.firstName ? -1 : a.firstName > b.firstName ? 1 : 0;
-    });
-
-    const slots = [{ firstName: realFirstName, isReal: true }];
-    for (let k = 0; k < privacy.decoys; k += 1) {
-      slots.push({ firstName: ranked[k].firstName, isReal: false });
-    }
-
-    // Unbiased CSPRNG Fisher-Yates shuffle.
-    for (let i = slots.length - 1; i >= 1; i -= 1) {
-      const j = uniformBelow(cryptoImpl, i + 1);
-      const tmp = slots[i];
-      slots[i] = slots[j];
-      slots[j] = tmp;
-    }
-
-    const frozenSlots = slots.map((slot) =>
-      Object.freeze({
-        firstName: slot.firstName,
-        isReal: slot.isReal,
-        jitterMs: drawInclusiveJitter(cryptoImpl, privacy.jitterMs),
-      })
+    perUpstream.push(
+      buildShuffledSlotsForUpstream(realFirstName, selectedDecoys, privacy.jitterMs, cryptoImpl)
     );
-    perUpstream.push(Object.freeze(frozenSlots));
   }
 
   return Object.freeze(perUpstream);
@@ -949,6 +1112,7 @@ export function createWalletRpcClient({
   cryptoImpl = globalThis.crypto,
   sleepImpl = defaultAbortableSleep,
   sessionSalt = undefined,
+  getVerifier = undefined,
 }) {
   assertRequiredWasmExports(wasm);
   if (typeof fetchImpl !== "function") {
@@ -956,6 +1120,18 @@ export function createWalletRpcClient({
   }
   if (typeof sleepImpl !== "function") {
     throw new PackMoldError("invalid_wallet_rpc_config", "sleepImpl must be a function");
+  }
+  if (getVerifier !== undefined && typeof getVerifier !== "function") {
+    throw new PackMoldError("invalid_wallet_rpc_config", "getVerifier must be a function when provided");
+  }
+  if (
+    getVerifier !== undefined &&
+    typeof wasm.NocketBalanceRound.prototype?.finalizePageWithVerifier !== "function"
+  ) {
+    throw new PackMoldError(
+      "invalid_wasm_module",
+      "missing required wasm method: finalizePageWithVerifier"
+    );
   }
   if (
     !cryptoImpl ||
@@ -979,8 +1155,8 @@ export function createWalletRpcClient({
     cryptoImpl.getRandomValues(privateSalt);
   }
 
-  // Pre-validate every static decoy pool entry against WASM's canonical `Digest::from_base58`
-  // so no non-canonical/out-of-field string can silently degrade k-anonymity at runtime (`SEC-01`).
+  // Pre-validate every static decoy pool and walletIdentities entry against WASM's canonical
+  // `Digest::from_base58` so no non-canonical/out-of-field string can degrade k-anonymity (`SEC-01`).
   if (parsedConfig.privacy.mode === "static_pool") {
     for (let i = 0; i < parsedConfig.privacy.decoyPool.length; i += 1) {
       try {
@@ -996,6 +1172,22 @@ export function createWalletRpcClient({
         );
       }
     }
+    if (parsedConfig.privacy.walletIdentities !== undefined) {
+      for (let i = 0; i < parsedConfig.privacy.walletIdentities.length; i += 1) {
+        try {
+          wasm.encodeWalletGetBalanceByFirstNameRequest(
+            parsedConfig.privacy.walletIdentities[i],
+            undefined,
+            0
+          );
+        } catch {
+          throw new PackMoldError(
+            "invalid_wallet_rpc_config",
+            "walletIdentities contains invalid base58 digest"
+          );
+        }
+      }
+    }
   }
 
   const allowedWalletPaths = new Set([
@@ -1005,15 +1197,265 @@ export function createWalletRpcClient({
   ]);
   const upstreamCount = parsedConfig.rpcOrigins.length;
 
+  // Precompute immutable static-pool cohort inputs once per client instance.
+  const staticWalletIdentities =
+    parsedConfig.privacy.mode === "static_pool"
+      ? (parsedConfig.privacy.walletIdentities ?? null)
+      : null;
+  const staticWalletIdSet =
+    staticWalletIdentities !== null ? new Set(staticWalletIdentities) : null;
+  const staticEligiblePool =
+    parsedConfig.privacy.mode === "static_pool"
+      ? staticWalletIdSet !== null
+        ? parsedConfig.privacy.decoyPool.filter((cand) => !staticWalletIdSet.has(cand))
+        : parsedConfig.privacy.decoyPool
+      : null;
+  const staticCapacity =
+    parsedConfig.privacy.mode === "static_pool"
+      ? Math.floor(staticEligiblePool.length / parsedConfig.privacy.decoys)
+      : 0;
+
+  // Per-upstream sibling-safe disjoint cohort registry serialized across async SHA-256 calls.
+  const assignedCohorts = Array.from({ length: upstreamCount }, () => new Map());
+  const claimedDecoys = Array.from({ length: upstreamCount }, () => new Set());
+  let walletIdentitiesSeeded = false;
+  let cohortLock = Promise.resolve();
+
+  function withCohortLock(fn) {
+    const next = cohortLock.then(fn, fn);
+    cohortLock = next.then(
+      () => undefined,
+      () => undefined
+    );
+    return next;
+  }
+
+  async function resolveStickyDecoysByUpstream(firstNameB58) {
+    if (parsedConfig.privacy.mode === "off") {
+      return Array.from({ length: upstreamCount }, () => []);
+    }
+    return withCohortLock(async () => {
+      const privacy = parsedConfig.privacy;
+      const walletIdentities = staticWalletIdentities;
+      const walletIdSet = staticWalletIdSet;
+      const eligiblePool = staticEligiblePool;
+      const capacity = staticCapacity;
+
+      // Lazily pre-seed declared walletIdentities slices into both `assignedCohorts[u]` and
+      // `claimedDecoys[u]` so any declared identity keeps its exact append-only slice and any
+      // unlisted identity triggers Scenario B sibling-reuse if it overlaps a declared slice.
+      if (walletIdentities !== null && !walletIdentitiesSeeded) {
+        const seededCount = Math.min(walletIdentities.length, capacity);
+        for (let u = 0; u < upstreamCount; u += 1) {
+          const permuted = await permutePoolForUpstream(cryptoImpl, privateSalt, u, eligiblePool);
+          for (let idx = 0; idx < seededCount; idx += 1) {
+            const id = walletIdentities[idx];
+            const slice = permuted.slice(idx * privacy.decoys, (idx + 1) * privacy.decoys);
+            assignedCohorts[u].set(id, slice);
+            claimedDecoys[u].add(id);
+            for (const dec of slice) {
+              claimedDecoys[u].add(dec);
+            }
+          }
+          for (let idx = seededCount; idx < walletIdentities.length; idx += 1) {
+            claimedDecoys[u].add(walletIdentities[idx]);
+          }
+        }
+        walletIdentitiesSeeded = true;
+      }
+
+      const perUpstream = new Array(upstreamCount);
+      for (let u = 0; u < upstreamCount; u += 1) {
+        // Step 1: Reuse already-assigned sticky cohort (including declared walletIdentities slices).
+        const existing = assignedCohorts[u].get(firstNameB58);
+        if (existing !== undefined) {
+          perUpstream[u] = existing;
+          continue;
+        }
+
+        // Declared overflow identity (`idx >= capacity`): independent ranking over `eligiblePool`
+        // (never shifts earlier slices; still excludes sibling walletIdentities).
+        if (walletIdentities !== null && walletIdSet.has(firstNameB58)) {
+          const candidates = eligiblePool.filter((c) => c !== firstNameB58);
+          if (candidates.length < privacy.decoys) {
+            throw new PackMoldError(
+              "insufficient_decoy_pool",
+              "decoy pool does not contain enough distinct non-target digests"
+            );
+          }
+          const ranked = await rankCandidatesForReal(
+            cryptoImpl,
+            privateSalt,
+            u,
+            firstNameB58,
+            candidates
+          );
+          const chosen = ranked.slice(0, privacy.decoys);
+          if (assignedCohorts[u].size < MAX_CACHED_IDENTITY_COHORTS) {
+            assignedCohorts[u].set(firstNameB58, chosen);
+          }
+          perUpstream[u] = chosen;
+          continue;
+        }
+
+        // Step 2 (Sibling-reuse Scenario B): if `firstNameB58` already appeared as a decoy in a
+        // previously assigned cohort `{rPrev, ...prevDecoys}`, emit the identical `(D+1)`-set
+        // `{rPrev, firstNameB58, ...}` with zero single-element intersection leak!
+        let reused = null;
+        for (const [rPrev, prevDecoys] of assignedCohorts[u].entries()) {
+          if (prevDecoys.includes(firstNameB58)) {
+            reused = [rPrev, ...prevDecoys.filter((d) => d !== firstNameB58)];
+            break;
+          }
+        }
+        if (reused !== null) {
+          if (assignedCohorts[u].size < MAX_CACHED_IDENTITY_COHORTS) {
+            assignedCohorts[u].set(firstNameB58, reused);
+            claimedDecoys[u].add(firstNameB58);
+          }
+          perUpstream[u] = reused;
+          continue;
+        }
+
+        // Step 3: Disjoint session-sticky allocation (only below cap so `claimedDecoys` is never
+        // mutated without caching, preventing cap-vs-stickiness collapse).
+        const fullCandidates = eligiblePool.filter((c) => c !== firstNameB58);
+        if (fullCandidates.length < privacy.decoys) {
+          throw new PackMoldError(
+            "insufficient_decoy_pool",
+            "decoy pool does not contain enough distinct non-target digests"
+          );
+        }
+        if (assignedCohorts[u].size < MAX_CACHED_IDENTITY_COHORTS) {
+          const unused = fullCandidates.filter((c) => !claimedDecoys[u].has(c));
+          if (unused.length >= privacy.decoys) {
+            const ranked = await rankCandidatesForReal(
+              cryptoImpl,
+              privateSalt,
+              u,
+              firstNameB58,
+              unused
+            );
+            const chosen = ranked.slice(0, privacy.decoys);
+            assignedCohorts[u].set(firstNameB58, chosen);
+            claimedDecoys[u].add(firstNameB58);
+            for (const dec of chosen) {
+              claimedDecoys[u].add(dec);
+            }
+            perUpstream[u] = chosen;
+            continue;
+          }
+        }
+
+        // Step 4: At-cap or pool-exhaustion pure deterministic fallback (never mutates state).
+        const ranked = await rankCandidatesForReal(
+          cryptoImpl,
+          privateSalt,
+          u,
+          firstNameB58,
+          fullCandidates
+        );
+        perUpstream[u] = ranked.slice(0, privacy.decoys);
+      }
+      return perUpstream;
+    });
+  }
+
+  /**
+   * Single-owner sequential-slot + jitter + decoy-drain execution loop shared by page 1 and `page 2+`.
+   */
+  async function dispatchCohortSlots({
+    upstreamIds,
+    slotsByUpstream,
+    realFrameForUpstream,
+    decoyFrames,
+    signal,
+  }) {
+    const realResults = new Map();
+    const tasks = upstreamIds.map(async (upstreamId) => {
+      const origin = parsedConfig.rpcOrigins[upstreamId];
+      const slots = slotsByUpstream.get(upstreamId);
+      for (const slot of slots) {
+        if (signal && signal.aborted) {
+          break;
+        }
+        if (slot.jitterMs > 0) {
+          try {
+            await sleepImpl(slot.jitterMs, signal);
+          } catch (sleepErr) {
+            if (signal && signal.aborted) {
+              break;
+            }
+            throw sleepErr;
+          }
+        }
+        if (signal && signal.aborted) {
+          break;
+        }
+        const bodyBytes = slot.isReal
+          ? realFrameForUpstream(upstreamId)
+          : decoyFrames.get(slot.firstName);
+        try {
+          const res = await postGrpcWebUnary(
+            fetchImpl,
+            origin,
+            limits.rpcPathWalletGetBalance,
+            bodyBytes,
+            limits,
+            allowedWalletPaths,
+            { signal, timeoutMs: parsedConfig.rpcTimeoutMs }
+          );
+          if (slot.isReal) {
+            realResults.set(upstreamId, { ok: true, res });
+          }
+          // Decoy bounded body is fully drained inside postGrpcWebUnary and discarded here.
+        } catch (rpcErr) {
+          if (slot.isReal) {
+            realResults.set(upstreamId, { ok: false, err: rpcErr });
+          } else if (signal && signal.aborted) {
+            break;
+          }
+        }
+      }
+    });
+    const settled = await Promise.allSettled(tasks);
+    if (signal && signal.aborted) {
+      throw new PackMoldError("aborted", "balance request aborted");
+    }
+    for (const outcome of settled) {
+      if (outcome.status === "rejected") {
+        throw outcome.reason;
+      }
+    }
+    return realResults;
+  }
+
   function feedOutcomeToRound(round, upstreamId, outcome) {
     if (outcome && outcome.ok) {
-      round.pushFrame(upstreamId, outcome.res.bytes, outcome.res.httpGrpcStatusOk);
+      round.pushFrame(upstreamId, outcome.res.bytes, outcome.res.httpGrpcStatus);
     } else {
       const isTimeout = Boolean(
         outcome && outcome.err instanceof PackMoldError && outcome.err.code === "timeout"
       );
       round.pushFailure(upstreamId, isTimeout);
     }
+  }
+
+  function finalizeBalancePage(round) {
+    if (getVerifier !== undefined) {
+      const activeVerifier = getVerifier();
+      if (activeVerifier === null || activeVerifier === undefined) {
+        throw new PackMoldError("verifier_unavailable", "configured verifier is unavailable");
+      }
+      if (typeof round.finalizePageWithVerifier !== "function") {
+        throw new PackMoldError(
+          "invalid_wasm_module",
+          "missing required wasm method: finalizePageWithVerifier"
+        );
+      }
+      return round.finalizePageWithVerifier(activeVerifier);
+    }
+    return round.finalizePage();
   }
 
   async function dispatchUnaryToAllUpstreams(grpcPath, reqFrame, signal) {
@@ -1051,6 +1493,13 @@ export function createWalletRpcClient({
         throw new PackMoldError("invalid_base58_digest", "firstNameB58 length out of bounds");
       }
       const checkedPageLimit = validateOptionalPageLimit(pageLimit);
+      // Fail closed before encoding or network dispatch if a verifier is configured but unavailable (zero-leakage).
+      if (getVerifier !== undefined) {
+        const preflightVerifier = getVerifier();
+        if (preflightVerifier === null || preflightVerifier === undefined) {
+          throw new PackMoldError("verifier_unavailable", "configured verifier is unavailable");
+        }
+      }
       // Pre-encode real page-1 frame BEFORE decoy scheduling or network dispatch (zero-leakage).
       const realPage1Frame = wasm.encodeWalletGetBalanceByFirstNameRequest(
         firstNameB58,
@@ -1058,34 +1507,44 @@ export function createWalletRpcClient({
         checkedPageLimit
       );
 
-      for (let attempt = 0; attempt <= parsedConfig.maxSkewRetries; attempt += 1) {
+      const allUpstreamIds = Array.from({ length: upstreamCount }, (_, idx) => idx);
+      const stickyDecoysByUpstream = await resolveStickyDecoysByUpstream(firstNameB58);
+
+      // Pre-encode all decoy frames once before touching the network (`SEC-01`).
+      const decoyFrames = new Map();
+      for (let u = 0; u < upstreamCount; u += 1) {
+        for (const decoyFirstName of stickyDecoysByUpstream[u]) {
+          if (!decoyFrames.has(decoyFirstName)) {
+            decoyFrames.set(
+              decoyFirstName,
+              wasm.encodeWalletGetBalanceByFirstNameRequest(
+                decoyFirstName,
+                undefined,
+                checkedPageLimit
+              )
+            );
+          }
+        }
+      }
+
+      const maxAttempts = parsedConfig.privacy.mode === "off" ? parsedConfig.maxSkewRetries : 0;
+      for (let attempt = 0; attempt <= maxAttempts; attempt += 1) {
         if (signal && signal.aborted) {
           throw new PackMoldError("aborted", "balance request aborted");
         }
 
-        const schedule = await buildBalanceAttemptSchedule({
-          sessionSalt: privateSalt,
-          realFirstName: firstNameB58,
-          upstreamCount,
-          privacy: parsedConfig.privacy,
-          cryptoImpl,
-        });
-
-        // Pre-encode all decoy frames before touching the network (`SEC-01`).
-        const decoyFrames = new Map();
-        for (const upstreamSlots of schedule) {
-          for (const slot of upstreamSlots) {
-            if (!slot.isReal && !decoyFrames.has(slot.firstName)) {
-              decoyFrames.set(
-                slot.firstName,
-                wasm.encodeWalletGetBalanceByFirstNameRequest(
-                  slot.firstName,
-                  undefined,
-                  checkedPageLimit
+        const page1SlotsByUpstream = new Map();
+        for (let u = 0; u < upstreamCount; u += 1) {
+          const slots =
+            parsedConfig.privacy.mode === "static_pool"
+              ? buildShuffledSlotsForUpstream(
+                  firstNameB58,
+                  stickyDecoysByUpstream[u],
+                  parsedConfig.privacy.jitterMs,
+                  cryptoImpl
                 )
-              );
-            }
-          }
+              : Object.freeze([Object.freeze({ firstName: firstNameB58, isReal: true, jitterMs: 0 })]);
+          page1SlotsByUpstream.set(u, slots);
         }
 
         let round = null;
@@ -1097,83 +1556,35 @@ export function createWalletRpcClient({
             BigInt(parsedConfig.maxHeightSkew)
           );
 
-          // Page 1: run all N upstream sequential-slot cohorts concurrently via Promise.allSettled.
-          const page1RealResults = new Array(upstreamCount);
-          const upstreamTasks = schedule.map(async (slots, upstreamId) => {
-            const origin = parsedConfig.rpcOrigins[upstreamId];
-            for (const slot of slots) {
-              if (signal && signal.aborted) {
-                break;
-              }
-              if (slot.jitterMs > 0) {
-                try {
-                  await sleepImpl(slot.jitterMs, signal);
-                } catch (sleepErr) {
-                  if (signal && signal.aborted) {
-                    break;
-                  }
-                  throw sleepErr;
-                }
-              }
-              if (signal && signal.aborted) {
-                break;
-              }
-              const bodyBytes = slot.isReal ? realPage1Frame : decoyFrames.get(slot.firstName);
-              try {
-                const res = await postGrpcWebUnary(
-                  fetchImpl,
-                  origin,
-                  limits.rpcPathWalletGetBalance,
-                  bodyBytes,
-                  limits,
-                  allowedWalletPaths,
-                  { signal, timeoutMs: parsedConfig.rpcTimeoutMs }
-                );
-                if (slot.isReal) {
-                  page1RealResults[upstreamId] = { ok: true, res };
-                }
-                // Decoy bounded body is fully drained inside postGrpcWebUnary and discarded here.
-              } catch (rpcErr) {
-                if (slot.isReal) {
-                  page1RealResults[upstreamId] = { ok: false, err: rpcErr };
-                } else if (signal && signal.aborted) {
-                  break;
-                }
-              }
-            }
+          // Page 1: run all N upstream sequential-slot cohorts concurrently via shared dispatcher.
+          const page1RealResults = await dispatchCohortSlots({
+            upstreamIds: allUpstreamIds,
+            slotsByUpstream: page1SlotsByUpstream,
+            realFrameForUpstream: () => realPage1Frame,
+            decoyFrames,
+            signal,
           });
-          const settledPage1 = await Promise.allSettled(upstreamTasks);
-
-          if (signal && signal.aborted) {
-            throw new PackMoldError("aborted", "balance request aborted");
-          }
-          for (const outcome of settledPage1) {
-            if (outcome.status === "rejected") {
-              throw outcome.reason;
-            }
-          }
 
           for (let upstreamId = 0; upstreamId < upstreamCount; upstreamId += 1) {
-            feedOutcomeToRound(round, upstreamId, page1RealResults[upstreamId]);
+            feedOutcomeToRound(round, upstreamId, page1RealResults.get(upstreamId));
           }
 
           let page;
           try {
-            page = moldBalancePageJson(round.finalizePage(), limits, upstreamCount);
+            page = moldBalancePageJson(finalizeBalancePage(round), limits, upstreamCount);
           } catch (page1Err) {
             const molded = moldWalletRpcError(page1Err, limits);
+            // Defense-in-depth: NEVER auto-retry `height_skew` under privacy mode (closes active
+            // retry binary-search oracle; consuming wallets must wait for next scheduled poll).
             if (
+              parsedConfig.privacy.mode === "off" &&
               molded.kind === "kernel_wallet_rpc" &&
               molded.code === "height_skew" &&
-              attempt < parsedConfig.maxSkewRetries
+              attempt < maxAttempts
             ) {
               round.free();
               round = null;
-              const retryJitter =
-                parsedConfig.privacy.mode === "static_pool"
-                  ? drawInclusiveJitter(cryptoImpl, parsedConfig.privacy.jitterMs)
-                  : 0;
-              await sleepImpl(SKEW_RETRY_BACKOFF_MS + retryJitter, signal);
+              await sleepImpl(SKEW_RETRY_BACKOFF_MS, signal);
               continue;
             }
             return Object.freeze({ ok: false, error: molded });
@@ -1186,7 +1597,8 @@ export function createWalletRpcClient({
           const pinnedHeight = page.height;
           const pinnedBlockId = page.blockId;
 
-          // Continuation pages (`page 2+`): strictly `while (page.hasMore)` with fail-closed cap.
+          // Continuation pages (`page 2+`): strictly `while (page.hasMore)` with fail-closed cap
+          // and full sticky-cohort decoy cover when privacy mode is active.
           while (page.hasMore) {
             if (signal && signal.aborted) {
               throw new PackMoldError("aborted", "balance request aborted");
@@ -1202,6 +1614,7 @@ export function createWalletRpcClient({
             const agreeingIds = page.agreeing;
             const tokens = page.nextPageTokens;
             const contFrames = new Map();
+            const contSlotsByUpstream = new Map();
             for (const id of agreeingIds) {
               contFrames.set(
                 id,
@@ -1211,63 +1624,33 @@ export function createWalletRpcClient({
                   checkedPageLimit
                 )
               );
+              const slots =
+                parsedConfig.privacy.mode === "static_pool"
+                  ? buildShuffledSlotsForUpstream(
+                      firstNameB58,
+                      stickyDecoysByUpstream[id],
+                      parsedConfig.privacy.jitterMs,
+                      cryptoImpl
+                    )
+                  : Object.freeze([
+                      Object.freeze({ firstName: firstNameB58, isReal: true, jitterMs: 0 }),
+                    ]);
+              contSlotsByUpstream.set(id, slots);
             }
 
-            const contResults = new Map();
-            const contTasks = agreeingIds.map(async (upstreamId) => {
-              if (signal && signal.aborted) {
-                return;
-              }
-              if (
-                parsedConfig.privacy.mode === "static_pool" &&
-                parsedConfig.privacy.jitterMs > 0
-              ) {
-                const jitter = drawInclusiveJitter(cryptoImpl, parsedConfig.privacy.jitterMs);
-                if (jitter > 0) {
-                  try {
-                    await sleepImpl(jitter, signal);
-                  } catch (sleepErr) {
-                    if (signal && signal.aborted) {
-                      return;
-                    }
-                    throw sleepErr;
-                  }
-                }
-              }
-              if (signal && signal.aborted) {
-                return;
-              }
-              try {
-                const res = await postGrpcWebUnary(
-                  fetchImpl,
-                  parsedConfig.rpcOrigins[upstreamId],
-                  limits.rpcPathWalletGetBalance,
-                  contFrames.get(upstreamId),
-                  limits,
-                  allowedWalletPaths,
-                  { signal, timeoutMs: parsedConfig.rpcTimeoutMs }
-                );
-                contResults.set(upstreamId, { ok: true, res });
-              } catch (rpcErr) {
-                contResults.set(upstreamId, { ok: false, err: rpcErr });
-              }
+            const contResults = await dispatchCohortSlots({
+              upstreamIds: agreeingIds,
+              slotsByUpstream: contSlotsByUpstream,
+              realFrameForUpstream: (id) => contFrames.get(id),
+              decoyFrames,
+              signal,
             });
-            const settledCont = await Promise.allSettled(contTasks);
-
-            if (signal && signal.aborted) {
-              throw new PackMoldError("aborted", "balance request aborted");
-            }
-            for (const outcome of settledCont) {
-              if (outcome.status === "rejected") {
-                throw outcome.reason;
-              }
-            }
 
             for (const upstreamId of agreeingIds) {
               feedOutcomeToRound(round, upstreamId, contResults.get(upstreamId));
             }
 
-            page = moldBalancePageJson(round.finalizePage(), limits, upstreamCount);
+            page = moldBalancePageJson(finalizeBalancePage(round), limits, upstreamCount);
             pagesFetched += 1;
             lastAgreeing = page.agreeing;
             for (const note of page.notes) {

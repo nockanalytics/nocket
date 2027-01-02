@@ -5,12 +5,15 @@
 // all protocol/filter/RPC bounds come strictly from `moldKernelLimits(kernelLimitsJson())`).
 import {
   assertExactOwnKeys,
-  composeTimeoutSignal,
+  CANONICAL_DEC_RE,
   DEFAULT_RPC_TIMEOUT_MS,
+  fetchMirrorBytes,
   HEX_16_RE,
   HEX_64_RE,
   isPlainObject,
   MANIFEST_NETWORK,
+  MAX_U64,
+  MAX_U128,
   PackMoldError,
   parseBase58Digest,
   parseCanonicalU64String,
@@ -18,9 +21,9 @@ import {
   parsePositiveSafeInt,
   parseSafeNonNegInt,
   postGrpcWebUnary,
-  readBoundedResponse,
   sha256Hex,
   toVaneError,
+  VALID_STORAGE_MODES,
 } from "./packs.js";
 
 export { DEFAULT_RPC_TIMEOUT_MS };
@@ -44,9 +47,6 @@ export function isValidWatchInput(raw) {
     raw.length <= MAX_WATCH_INPUT_LEN
   );
 }
-
-const MAX_U128 = (1n << 128n) - 1n;
-const CANONICAL_DEC_RE = /^(?:0|[1-9][0-9]*)$/;
 
 const FILTER_HEAD_ROOT_KEYS = new Set([
   "schema_version",
@@ -135,8 +135,7 @@ const FILTER_EDGE_STATUS_KEYS = new Set([
   "restoredFromOpfs",
   "error",
 ]);
-const VALID_FILTER_STATES = new Set(["idle", "scanning", "synced", "error"]);
-const VALID_STORAGE_MODES = new Set(["opfs", "memory"]);
+export const VALID_FILTER_STATES = new Set(["idle", "scanning", "synced", "error"]);
 
 function parseHex64(raw, errorCode, label) {
   if (typeof raw !== "string" || !HEX_64_RE.test(raw)) {
@@ -686,7 +685,7 @@ export function parseFilterConfig(raw, defaultMirrorOrigin, limits = null) {
   let expectedFirstHeight = null;
   if (raw.expectedFirstHeight !== undefined && raw.expectedFirstHeight !== null) {
     if (typeof raw.expectedFirstHeight === "bigint") {
-      if (raw.expectedFirstHeight < 0n || raw.expectedFirstHeight > 18446744073709551615n) {
+      if (raw.expectedFirstHeight < 0n || raw.expectedFirstHeight > MAX_U64) {
         throw new PackMoldError(
           "invalid_filter_config",
           "filters.expectedFirstHeight out of u64 range"
@@ -749,42 +748,6 @@ export function parseFilterConfig(raw, defaultMirrorOrigin, limits = null) {
   });
 }
 
-async function fetchMirrorFilterBytes(fetchImpl, url, maxBytes, signal, timeoutMs) {
-  const guard = composeTimeoutSignal(signal, timeoutMs);
-  try {
-    let response;
-    try {
-      response = await fetchImpl(url, {
-        method: "GET",
-        mode: "cors",
-        credentials: "omit",
-        redirect: "error",
-        cache: "no-store",
-        referrerPolicy: "no-referrer",
-        signal: guard.signal,
-      });
-    } catch (err) {
-      if (guard.isTimedOut()) {
-        throw new PackMoldError("timeout", "filter mirror request timed out");
-      }
-      if (signal && signal.aborted) {
-        throw new PackMoldError("aborted", "filter mirror request aborted");
-      }
-      throw new PackMoldError("network_error", err instanceof Error ? err.message : String(err));
-    }
-    try {
-      return await readBoundedResponse(response, maxBytes, guard.signal);
-    } catch (err) {
-      if (guard.isTimedOut()) {
-        throw new PackMoldError("timeout", "filter mirror response timed out");
-      }
-      throw err;
-    }
-  } finally {
-    guard.cleanup();
-  }
-}
-
 /**
  * Fetch and mold `filters/v1/head.json` (`redirect: "error"`, `<= 16 KiB` decompressed).
  */
@@ -794,12 +757,11 @@ export async function runFetchFilterHead(
   limits,
   { signal = undefined, timeoutMs = DEFAULT_FILTER_FETCH_TIMEOUT_MS } = {}
 ) {
-  const bytes = await fetchMirrorFilterBytes(
+  const bytes = await fetchMirrorBytes(
     fetchImpl,
     `${filterMirrorOrigin}/${FILTER_HEAD_MANIFEST_PATH}`,
     MAX_FILTER_HEAD_JSON_BYTES,
-    signal,
-    timeoutMs
+    { signal, timeoutMs, redirect: "error" }
   );
   return parseFilterHeadManifest(bytes, limits);
 }
@@ -836,12 +798,11 @@ export async function runFetchFilterObject(
     }
   }
 
-  const bytes = await fetchMirrorFilterBytes(
+  const bytes = await fetchMirrorBytes(
     fetchImpl,
     `${filterMirrorOrigin}/${desc.path}`,
     maxBytes,
-    signal,
-    timeoutMs
+    { signal, timeoutMs, redirect: "error" }
   );
   if (bytes.byteLength !== desc.byteLen) {
     throw new PackMoldError(
@@ -1384,7 +1345,7 @@ async function resolveHitBlock({
     throwIfAborted(signal);
     for (const r of blockResults) {
       if (r.ok) {
-        scanner.pushBlockDetailsFrame(r.upstreamId, r.res.bytes, r.res.httpGrpcStatusOk);
+        scanner.pushBlockDetailsFrame(r.upstreamId, r.res.bytes, r.res.httpGrpcStatus);
       } else {
         scanner.pushBlockDetailsFailure(r.upstreamId, r.isTimeout);
       }
@@ -1430,7 +1391,7 @@ async function resolveHitBlock({
         const txIdx = base + i;
         for (const r of chunkResults[i]) {
           if (r.ok) {
-            scanner.pushTxDetailsFrame(txIdx, r.upstreamId, r.res.bytes, r.res.httpGrpcStatusOk);
+            scanner.pushTxDetailsFrame(txIdx, r.upstreamId, r.res.bytes, r.res.httpGrpcStatus);
           } else {
             scanner.pushTxDetailsFailure(txIdx, r.upstreamId, r.isTimeout);
           }

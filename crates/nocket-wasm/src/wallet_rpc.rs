@@ -2,9 +2,10 @@
 //! RPCs (`WalletGetBalance`, `WalletSendTransaction`, `TransactionAccepted`).
 //!
 //! Workspace Laws (`TC-01`, `TC-07`):
-//! - ZERO JSON, ZERO Base64, ZERO gRPC-Web framing (`grpc_web.rs`), ZERO `MoldError`, and ZERO
+//! - ZERO JSON, ZERO Base64, ZERO gRPC-Web framing (`grpc_web.rs`), and ZERO
 //!   `wasm_bindgen` / `JsValue` coupling.
-//! - Calls `nocket_core::quorum::{quorum_balance, quorum_broadcast, quorum_tx_accepted}` verbatim.
+//! - Calls `nocket_core::quorum::{quorum_balance_at_tip, quorum_broadcast, quorum_tx_accepted}`
+//!   verbatim (isolating per-upstream `first_name` mismatches as `MoldError::InconsistentField`).
 //! - Pre-finalization errors (`InvalidUpstreamId`, `DuplicateUpstreamReply`, `RoundIncomplete`,
 //!   `PageNotFinalized`, `NoMorePages`, `RoundAlreadyFinalized`) leave round state intact.
 //! - Post-completeness finalize failures take & drop `replies` via `core::mem::take` and transition
@@ -15,10 +16,12 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use nocket_core::quorum::{
-    quorum_balance, quorum_broadcast, quorum_tx_accepted, BroadcastSummary, KofN, KofNError,
+    quorum_balance_at_tip, quorum_broadcast, quorum_tx_accepted, BroadcastSummary, KofN, KofNError,
     QuorumOutcome, SkewPolicy, UpstreamFailure, UpstreamId, UpstreamReply, MAX_UPSTREAMS,
 };
-use nocket_core::rpc::{BalanceReply, Note, NoteName, MAX_BALANCE_NOTES, MAX_BALANCE_PAGES};
+use nocket_core::rpc::{
+    BalanceReply, MoldError, Note, NoteName, MAX_BALANCE_NOTES, MAX_BALANCE_PAGES,
+};
 use nocket_core::Digest;
 
 /// Maximum caller-configurable block-height skew accepted on [`BalanceSessionState`].
@@ -45,6 +48,8 @@ pub enum RoundOwnError {
     QuorumNotMet,
     IncomparablePagination,
     InvalidQuorumInput,
+    VerifiedHeaderMismatch,
+    StaleBalanceSnapshot,
 }
 
 error_code_table!(pub(crate) ROUND_ERROR_CODES, pub(crate) round_own_error_code, RoundOwnError => {
@@ -66,6 +71,8 @@ error_code_table!(pub(crate) ROUND_ERROR_CODES, pub(crate) round_own_error_code,
     RoundOwnError::QuorumNotMet => "quorum_not_met",
     RoundOwnError::IncomparablePagination => "incomparable_pagination",
     RoundOwnError::InvalidQuorumInput => "invalid_quorum_input",
+    RoundOwnError::VerifiedHeaderMismatch => "verified_header_mismatch",
+    RoundOwnError::StaleBalanceSnapshot => "stale_balance_snapshot",
 });
 
 /// Closed pure domain error enum returned by [`reduce_balance`], [`reduce_broadcast`], and
@@ -179,11 +186,28 @@ pub struct VerifiedBalancePage {
     pub notes: Vec<Note>,
 }
 
-/// Pure `(BalanceSessionState, BalanceEvent) -> Result<Option<VerifiedBalancePage>, RoundError>` reducer.
+const FIRST_NAME_MISMATCH_FIELD: &str = "balance.notes.first_name";
+
+/// Pure `(BalanceSessionState, BalanceEvent) -> Result<Option<VerifiedBalancePage>, RoundError>`
+/// reducer without an external PoW verifier anchor.
 pub fn reduce_balance(
     state: &mut BalanceSessionState,
     event: BalanceEvent,
 ) -> Result<Option<VerifiedBalancePage>, RoundError> {
+    reduce_balance_with_verifier(state, event, None, |_, _, _| Ok(()))
+}
+
+/// Pure `(BalanceSessionState, BalanceEvent)` reducer cross-checked against a PoW verifier anchor
+/// (`verified_tip_height` + single-owner snapshot verification callback).
+pub fn reduce_balance_with_verifier<F>(
+    state: &mut BalanceSessionState,
+    event: BalanceEvent,
+    verified_tip_height: Option<u64>,
+    verify_snapshot: F,
+) -> Result<Option<VerifiedBalancePage>, RoundError>
+where
+    F: FnOnce(u64, Digest, u64) -> Result<(), RoundOwnError>,
+{
     match event {
         BalanceEvent::PushReply { upstream, reply } => {
             if state.phase != BalancePhase::CollectingPage {
@@ -195,10 +219,23 @@ pub fn reduce_balance(
             if state.replies.iter().any(|r| r.upstream == upstream) {
                 return Err(RoundError::Own(RoundOwnError::DuplicateUpstreamReply));
             }
-            state.replies.push(UpstreamReply {
-                upstream,
-                outcome: reply,
-            });
+            // Isolate any single upstream returning notes for a mismatched `first_name` before
+            // quorum evaluation so 1 Byzantine upstream in `2-of-3` cannot cause false Divergence.
+            let outcome = match reply {
+                Ok(bal)
+                    if bal
+                        .snapshot
+                        .notes
+                        .iter()
+                        .any(|note| note.name.first != state.expected_first_name) =>
+                {
+                    Err(UpstreamFailure::Mold(MoldError::InconsistentField(
+                        FIRST_NAME_MISMATCH_FIELD,
+                    )))
+                }
+                other => other,
+            };
+            state.replies.push(UpstreamReply { upstream, outcome });
             Ok(None)
         }
         BalanceEvent::BeginNextPage => match state.phase {
@@ -240,7 +277,8 @@ pub fn reduce_balance(
                 }
             };
 
-            let outcome = quorum_balance(&replies, &page_policy, state.skew);
+            let outcome =
+                quorum_balance_at_tip(&replies, &page_policy, state.skew, verified_tip_height);
             drop(replies);
 
             let qv = match outcome {
@@ -259,11 +297,26 @@ pub fn reduce_balance(
                 }
                 QuorumOutcome::QuorumNotMet(qnm) => {
                     state.phase = BalancePhase::Complete;
-                    return Err(RoundError::Own(if qnm.incomparable_pagination {
-                        RoundOwnError::IncomparablePagination
-                    } else {
-                        RoundOwnError::QuorumNotMet
-                    }));
+                    let first_name_mismatches = qnm
+                        .failures
+                        .iter()
+                        .filter(|(_, f)| {
+                            matches!(
+                                f,
+                                UpstreamFailure::Mold(MoldError::InconsistentField(field))
+                                    if *field == FIRST_NAME_MISMATCH_FIELD
+                            )
+                        })
+                        .count();
+                    return Err(RoundError::Own(
+                        if first_name_mismatches >= page_policy.k() {
+                            RoundOwnError::ExpectedFirstNameMismatch
+                        } else if qnm.incomparable_pagination {
+                            RoundOwnError::IncomparablePagination
+                        } else {
+                            RoundOwnError::QuorumNotMet
+                        },
+                    ));
                 }
                 QuorumOutcome::InvalidInput(_) => {
                     state.phase = BalancePhase::Complete;
@@ -271,15 +324,14 @@ pub fn reduce_balance(
                 }
             };
 
-            // Pin every returned note's `first` digest to the queried `expected_first_name`.
-            if qv
-                .value
-                .notes
-                .iter()
-                .any(|note| note.name.first != state.expected_first_name)
-            {
+            // Cross-check resolved `(height, block_id)` against PoW-verified headers & checkpoint.
+            if let Err(err) = verify_snapshot(
+                qv.value.height,
+                qv.value.block_id,
+                state.skew.max_height_skew,
+            ) {
                 state.phase = BalancePhase::Complete;
-                return Err(RoundError::Own(RoundOwnError::ExpectedFirstNameMismatch));
+                return Err(RoundError::Own(err));
             }
 
             // Pin cross-page snapshot `(height, block_id)`.

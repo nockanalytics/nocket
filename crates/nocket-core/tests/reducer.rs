@@ -77,14 +77,15 @@ fn encode_blocks_resp(current_height: u64, blocks: &[(u64, u64, u64)], token: &s
 fn encode_balance_resp(
     height: u64,
     block_id_seed: u64,
-    note_seeds: &[u64],
+    first_seed: u64,
+    note_last_seeds: &[u64],
     token: &str,
 ) -> Vec<u8> {
-    let notes = note_seeds
+    let first = d(first_seed);
+    let notes = note_last_seeds
         .iter()
-        .map(|&seed| {
-            let first = d(seed);
-            let last = d(seed + 100);
+        .map(|&last_seed| {
+            let last = d(last_seed);
             pb_v2::BalanceEntry {
                 name: Some(pb_v1::Name {
                     first: Some(pb_hash(first)),
@@ -398,6 +399,7 @@ fn real_mainnet_pow_header_tip_proof_pack_filter_quorum_and_nks1_persistence() {
             first_height: 205_500,
             last_height: 205_501,
             tip,
+            reorg_fork_height: None,
         }] if tip.height() == 205_501
     ));
     assert_eq!(s2.verified_header_count(), 2);
@@ -1020,7 +1022,7 @@ fn opaque_per_upstream_cursors_alignment_and_monotonicity() {
             request_id: RequestId(1),
             upstream: UpstreamId(0),
             rpc: RpcKind::WalletGetBalance,
-            bytes: encode_balance_resp(205_500, 500, &[10, 20], "tok-a"),
+            bytes: encode_balance_resp(205_500, 500, 1, &[10, 20], "tok-a"),
         },
     );
     let (s, cards) = reduce(
@@ -1029,7 +1031,7 @@ fn opaque_per_upstream_cursors_alignment_and_monotonicity() {
             request_id: RequestId(1),
             upstream: UpstreamId(1),
             rpc: RpcKind::WalletGetBalance,
-            bytes: encode_balance_resp(205_500, 500, &[10, 20], "tok-b"),
+            bytes: encode_balance_resp(205_500, 500, 1, &[10, 20], "tok-b"),
         },
     );
     assert!(matches!(
@@ -1147,7 +1149,7 @@ fn opaque_per_upstream_cursors_alignment_and_monotonicity() {
             request_id: RequestId(5),
             upstream: UpstreamId(0),
             rpc: RpcKind::WalletGetBalance,
-            bytes: encode_balance_resp(205_500, 500, &[20, 30], ""),
+            bytes: encode_balance_resp(205_500, 500, 1, &[20, 30], ""),
         },
     );
     let (s, c_replay) = reduce(
@@ -1156,7 +1158,7 @@ fn opaque_per_upstream_cursors_alignment_and_monotonicity() {
             request_id: RequestId(5),
             upstream: UpstreamId(1),
             rpc: RpcKind::WalletGetBalance,
-            bytes: encode_balance_resp(205_500, 500, &[20, 30], ""),
+            bytes: encode_balance_resp(205_500, 500, 1, &[20, 30], ""),
         },
     );
     assert_eq!(
@@ -1186,7 +1188,7 @@ fn opaque_per_upstream_cursors_alignment_and_monotonicity() {
             request_id: RequestId(6),
             upstream: UpstreamId(0),
             rpc: RpcKind::WalletGetBalance,
-            bytes: encode_balance_resp(205_501, 501, &[30], ""),
+            bytes: encode_balance_resp(205_501, 501, 1, &[30], ""),
         },
     );
     let (s, c_drift) = reduce(
@@ -1195,7 +1197,7 @@ fn opaque_per_upstream_cursors_alignment_and_monotonicity() {
             request_id: RequestId(6),
             upstream: UpstreamId(1),
             rpc: RpcKind::WalletGetBalance,
-            bytes: encode_balance_resp(205_501, 501, &[30], ""),
+            bytes: encode_balance_resp(205_501, 501, 1, &[30], ""),
         },
     );
     assert_eq!(
@@ -1334,4 +1336,653 @@ fn opaque_per_upstream_cursors_alignment_and_monotonicity() {
             reason: QueryFailure::CursorProgressViolation(blocks_cid),
         }]
     );
+}
+
+#[test]
+fn reducer_enforces_request_binding_and_verified_header_commitment_cross_checks() {
+    use nocket_core::reducer::pack_verified_pages;
+    use nocket_core::rpc::BlockSelector;
+
+    // Seed a 2-of-3 kernel with real verified mainnet #206,291..=#206,293 so verified_headers
+    // holds authentic PoW headers and commitments.
+    let pages: [&[u8]; 3] = [
+        include_bytes!("../../nocket-pow/tests/fixtures/mainnet_aipow_206291.jam"),
+        include_bytes!("../../nocket-pow/tests/fixtures/mainnet_zkpow_206292.jam"),
+        include_bytes!("../../nocket-pow/tests/fixtures/mainnet_aipow_206293.jam"),
+    ];
+    let pack_291_293 = match pack_verified_pages(&pages) {
+        Ok(p) => p,
+        Err(e) => panic!("pack 291..=293 failed: {e}"),
+    };
+    let s = KernelState::init(kofn(2, &[0, 1, 2]), SkewPolicy::default_policy());
+    let (s, pack_cards) = reduce(
+        s,
+        Event::ProofPack {
+            request_id: RequestId(1),
+            bytes: pack_291_293.bytes,
+        },
+    );
+    assert!(matches!(
+        pack_cards.as_slice(),
+        [Card::ProofPackVerified {
+            first_height: 206_291,
+            last_height: 206_293,
+            ..
+        }]
+    ));
+    let h291 = match s.verified_header(206_291) {
+        Some(h) => h.clone(),
+        None => panic!("missing h291"),
+    };
+    let h292 = match s.verified_header(206_292) {
+        Some(h) => h.clone(),
+        None => panic!("missing h292"),
+    };
+    let h293 = match s.verified_header(206_293) {
+        Some(h) => h.clone(),
+        None => panic!("missing h293"),
+    };
+
+    let encode_bal_for_block = |height: u64, block_id: Digest, first_seed: u64, last_seed: u64| {
+        let first = d(first_seed);
+        let last = d(last_seed);
+        pb_pub::WalletGetBalanceResponse {
+            result: Some(pb_pub::wallet_get_balance_response::Result::Balance(
+                pb_v2::Balance {
+                    notes: vec![pb_v2::BalanceEntry {
+                        name: Some(pb_v1::Name {
+                            first: Some(pb_hash(first)),
+                            last: Some(pb_hash(last)),
+                        }),
+                        note: Some(pb_v2::Note {
+                            note_version: Some(pb_v2::note::NoteVersion::V1(pb_v2::NoteV1 {
+                                version: Some(pb_v1::NoteVersion { value: 1 }),
+                                origin_page: Some(pb_v1::BlockHeight {
+                                    value: height.min(206_291),
+                                }),
+                                name: Some(pb_v1::Name {
+                                    first: Some(pb_hash(first)),
+                                    last: Some(pb_hash(last)),
+                                }),
+                                note_data: Some(pb_v2::NoteData { entries: vec![] }),
+                                assets: Some(pb_v1::Nicks { value: 500 }),
+                            })),
+                        }),
+                    }],
+                    height: Some(pb_v1::BlockHeight { value: height }),
+                    block_id: Some(pb_hash(block_id)),
+                    page: Some(pb_v1::PageResponse {
+                        next_page_token: String::new(),
+                    }),
+                },
+            )),
+        }
+        .encode_to_vec()
+    };
+
+    // 1. 2-of-3 WalletGetBalance: 1 Byzantine upstream returns wrong first_name -> isolated as Mold
+    //    so 2 honest upstreams at verified #206,293 succeed without false Divergence!
+    let (s, _) = reduce(
+        s,
+        Event::StartQuery {
+            request_id: RequestId(10),
+            query: ReadRpc::WalletGetBalance {
+                selector: Identity::FirstName(d(1)),
+                limit: 10,
+                max_bytes: 0,
+                page: None,
+            },
+        },
+    );
+    let good_bal = encode_bal_for_block(206_293, h293.block_id(), 1, 10);
+    let wrong_fn_bal = encode_bal_for_block(206_293, h293.block_id(), 99, 10);
+    let (s, _) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(10),
+            upstream: UpstreamId(0),
+            rpc: RpcKind::WalletGetBalance,
+            bytes: good_bal.clone(),
+        },
+    );
+    let (s, _) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(10),
+            upstream: UpstreamId(1),
+            rpc: RpcKind::WalletGetBalance,
+            bytes: good_bal,
+        },
+    );
+    let (s, c_bal_iso) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(10),
+            upstream: UpstreamId(2),
+            rpc: RpcKind::WalletGetBalance,
+            bytes: wrong_fn_bal,
+        },
+    );
+    assert!(matches!(
+        c_bal_iso.as_slice(),
+        [Card::QueryResolved {
+            request_id: RequestId(10),
+            result: QueryResult::Balance {
+                outcome: QuorumOutcome::Quorum(q),
+                ..
+            },
+        }] if q.agreeing == vec![UpstreamId(0), UpstreamId(1)]
+    ));
+
+    // 2. Colluding Balance quorum contradicting verified #206,293 block_id -> VerifiedHeaderMismatch.
+    let (s, _) = reduce(
+        s,
+        Event::StartQuery {
+            request_id: RequestId(11),
+            query: ReadRpc::WalletGetBalance {
+                selector: Identity::FirstName(d(1)),
+                limit: 10,
+                max_bytes: 0,
+                page: None,
+            },
+        },
+    );
+    let spoof_bal = encode_bal_for_block(206_293, d(9999), 1, 10);
+    let (s, _) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(11),
+            upstream: UpstreamId(0),
+            rpc: RpcKind::WalletGetBalance,
+            bytes: spoof_bal.clone(),
+        },
+    );
+    let (s, _) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(11),
+            upstream: UpstreamId(1),
+            rpc: RpcKind::WalletGetBalance,
+            bytes: spoof_bal.clone(),
+        },
+    );
+    let (s, c_bal_mismatch) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(11),
+            upstream: UpstreamId(2),
+            rpc: RpcKind::WalletGetBalance,
+            bytes: spoof_bal,
+        },
+    );
+    assert_eq!(
+        c_bal_mismatch,
+        vec![Card::QueryFailed {
+            request_id: RequestId(11),
+            reason: QueryFailure::VerifiedHeaderMismatch {
+                height: 206_293,
+                field: "block_id",
+                expected_block_id: h293.block_id(),
+                observed_block_id: d(9999),
+            },
+        }]
+    );
+
+    // 3. Stale Balance snapshot (> max_height_skew=2 behind verified_tip 206_293) -> StaleSnapshot.
+    let (s, _) = reduce(
+        s,
+        Event::StartQuery {
+            request_id: RequestId(12),
+            query: ReadRpc::WalletGetBalance {
+                selector: Identity::FirstName(d(1)),
+                limit: 10,
+                max_bytes: 0,
+                page: None,
+            },
+        },
+    );
+    let stale_bal = encode_bal_for_block(206_200, d(200), 1, 10);
+    let (s, _) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(12),
+            upstream: UpstreamId(0),
+            rpc: RpcKind::WalletGetBalance,
+            bytes: stale_bal.clone(),
+        },
+    );
+    let (s, _) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(12),
+            upstream: UpstreamId(1),
+            rpc: RpcKind::WalletGetBalance,
+            bytes: stale_bal.clone(),
+        },
+    );
+    let (s, c_bal_stale) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(12),
+            upstream: UpstreamId(2),
+            rpc: RpcKind::WalletGetBalance,
+            bytes: stale_bal,
+        },
+    );
+    assert_eq!(
+        c_bal_stale,
+        vec![Card::QueryFailed {
+            request_id: RequestId(12),
+            reason: QueryFailure::StaleSnapshot {
+                snapshot_height: 206_200,
+                verified_height: 206_293,
+                max_allowed_skew: 2,
+            },
+        }]
+    );
+
+    // 4. GetBlocks: empty page-1 rejected as StaleSnapshot, AND forged tx_ids_root at #206,292 rejected!
+    let (s, _) = reduce(
+        s,
+        Event::StartQuery {
+            request_id: RequestId(13),
+            query: ReadRpc::GetBlocks {
+                limit: 5,
+                max_bytes: 0,
+                page: None,
+            },
+        },
+    );
+    let empty_blocks = encode_blocks_resp(206_293, &[], "");
+    let (s, _) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(13),
+            upstream: UpstreamId(0),
+            rpc: RpcKind::GetBlocks,
+            bytes: empty_blocks.clone(),
+        },
+    );
+    let (s, _) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(13),
+            upstream: UpstreamId(1),
+            rpc: RpcKind::GetBlocks,
+            bytes: empty_blocks.clone(),
+        },
+    );
+    let (s, c_empty_blks) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(13),
+            upstream: UpstreamId(2),
+            rpc: RpcKind::GetBlocks,
+            bytes: empty_blocks,
+        },
+    );
+    assert!(matches!(
+        c_empty_blks.as_slice(),
+        [Card::QueryFailed {
+            request_id: RequestId(13),
+            reason: QueryFailure::StaleSnapshot { .. },
+        }]
+    ));
+
+    // Adjacent height linkage: forged #206,294 with wrong parent != h293.block_id() -> prev_block_id mismatch!
+    let (s, _) = reduce(
+        s,
+        Event::StartQuery {
+            request_id: RequestId(14),
+            query: ReadRpc::GetBlocks {
+                limit: 1,
+                max_bytes: 0,
+                page: None,
+            },
+        },
+    );
+    let forged_294 = pb_pub::GetBlocksResponse {
+        result: Some(pb_pub::get_blocks_response::Result::Blocks(
+            pb_pub::BlocksData {
+                blocks: vec![pb_pub::BlockEntry {
+                    block_id: Some(pb_hash(d(294))),
+                    height: 206_294,
+                    parent: Some(pb_hash(d(9999))), // wrong parent!
+                    timestamp: h293.timestamp() + 1,
+                    tx_ids: vec![],
+                }],
+                current_height: 206_294,
+                page: Some(pb_v1::PageResponse {
+                    next_page_token: "t".into(),
+                }),
+            },
+        )),
+    }
+    .encode_to_vec();
+    let (s, _) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(14),
+            upstream: UpstreamId(0),
+            rpc: RpcKind::GetBlocks,
+            bytes: forged_294.clone(),
+        },
+    );
+    let (s, _) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(14),
+            upstream: UpstreamId(1),
+            rpc: RpcKind::GetBlocks,
+            bytes: forged_294.clone(),
+        },
+    );
+    let (s, c_adj_parent) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(14),
+            upstream: UpstreamId(2),
+            rpc: RpcKind::GetBlocks,
+            bytes: forged_294,
+        },
+    );
+    assert_eq!(
+        c_adj_parent,
+        vec![Card::QueryFailed {
+            request_id: RequestId(14),
+            reason: QueryFailure::VerifiedHeaderMismatch {
+                height: 206_294,
+                field: "prev_block_id",
+                expected_block_id: h293.block_id(),
+                observed_block_id: d(9999),
+            },
+        }]
+    );
+
+    // Adjacent lower height linkage: forged #206,290 with block_id != h291.parent() -> next_parent mismatch!
+    let (s, _) = reduce(
+        s,
+        Event::StartQuery {
+            request_id: RequestId(15),
+            query: ReadRpc::GetTransactionBlock { tx_id: d(77) },
+        },
+    );
+    let forged_tx_290 = pb_pub::GetTransactionBlockResponse {
+        result: Some(pb_pub::get_transaction_block_response::Result::Block(
+            pb_pub::TransactionBlockData {
+                block_id: Some(pb_hash(d(290))), // != h291.parent()
+                height: 206_290,
+                parent: Some(pb_hash(d(289))),
+                timestamp: 1000,
+            },
+        )),
+    }
+    .encode_to_vec();
+    let (s, _) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(15),
+            upstream: UpstreamId(0),
+            rpc: RpcKind::GetTransactionBlock,
+            bytes: forged_tx_290.clone(),
+        },
+    );
+    let (s, _) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(15),
+            upstream: UpstreamId(1),
+            rpc: RpcKind::GetTransactionBlock,
+            bytes: forged_tx_290.clone(),
+        },
+    );
+    let (s, c_next_parent) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(15),
+            upstream: UpstreamId(2),
+            rpc: RpcKind::GetTransactionBlock,
+            bytes: forged_tx_290,
+        },
+    );
+    assert_eq!(
+        c_next_parent,
+        vec![Card::QueryFailed {
+            request_id: RequestId(15),
+            reason: QueryFailure::VerifiedHeaderMismatch {
+                height: 206_290,
+                field: "next_parent",
+                expected_block_id: h291.parent(),
+                observed_block_id: d(290),
+            },
+        }]
+    );
+
+    // 5. GetBlockDetails selector mismatch (wrong height) isolated per-upstream; and colluding
+    //    BlockDetails with real block_id/header metadata but tampered coinbase -> coinbase_root mismatch!
+    let make_bd = |height: u64, cb_amount: u64| {
+        pb_pub::GetBlockDetailsResponse {
+            result: Some(pb_pub::get_block_details_response::Result::Details(
+                pb_pub::BlockDetails {
+                    block_id: Some(pb_hash(h292.block_id())),
+                    height,
+                    parent: Some(pb_hash(h292.parent())),
+                    pow: Some(pb_pub::ProofOfWork {
+                        present: true,
+                        raw_proof: None,
+                    }),
+                    timestamp: h292.timestamp(),
+                    epoch_counter: h292.epoch_counter(),
+                    target: Some(pb_pub::BigNum {
+                        display: String::new(),
+                        raw_bytes: h292.target().as_bignum().as_le_bytes().to_vec(),
+                        hex: String::new(),
+                    }),
+                    accumulated_work: Some(pb_pub::BigNum {
+                        display: String::new(),
+                        raw_bytes: h292.accumulated_work().as_bignum().as_le_bytes().to_vec(),
+                        hex: String::new(),
+                    }),
+                    tx_ids: vec![],
+                    coinbase: Some(pb_pub::CoinbaseSplit {
+                        version: Some(pb_pub::coinbase_split::Version::V1(
+                            pb_pub::CoinbaseSplitV1 {
+                                entries: vec![pb_pub::CoinbaseSplitV1Entry {
+                                    lock_hash: Some(pb_v1::Base58Hash {
+                                        hash: d(77).to_base58(),
+                                    }),
+                                    amount: Some(pb_v1::Nicks { value: cb_amount }),
+                                }],
+                            },
+                        )),
+                    }),
+                    msg: Some(pb_pub::PageMsg {
+                        raw: h292.msg().to_vec(),
+                        decoded: String::new(),
+                    }),
+                    tx_count: 0,
+                    has_pow: true,
+                    version: h292.version(),
+                    raw_page_bytes: None,
+                },
+            )),
+        }
+        .encode_to_vec()
+    };
+
+    let (s, _) = reduce(
+        s,
+        Event::StartQuery {
+            request_id: RequestId(16),
+            query: ReadRpc::GetBlockDetails {
+                selector: BlockSelector::Height(206_292),
+            },
+        },
+    );
+    let bd_tampered_cb = make_bd(206_292, 999_999);
+    let bd_wrong_h = make_bd(206_299, 999_999);
+    let (s, _) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(16),
+            upstream: UpstreamId(0),
+            rpc: RpcKind::GetBlockDetails,
+            bytes: bd_tampered_cb.clone(),
+        },
+    );
+    let (s, _) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(16),
+            upstream: UpstreamId(1),
+            rpc: RpcKind::GetBlockDetails,
+            bytes: bd_tampered_cb,
+        },
+    );
+    // Upstream 2 returns wrong height -> isolated as Mold; [0, 1] form quorum -> rejected on coinbase_root!
+    let (s, c_bd_cb) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(16),
+            upstream: UpstreamId(2),
+            rpc: RpcKind::GetBlockDetails,
+            bytes: bd_wrong_h,
+        },
+    );
+    assert_eq!(
+        c_bd_cb,
+        vec![Card::QueryFailed {
+            request_id: RequestId(16),
+            reason: QueryFailure::VerifiedHeaderMismatch {
+                height: 206_292,
+                field: "coinbase_root",
+                expected_block_id: h292.block_id(),
+                observed_block_id: h292.block_id(),
+            },
+        }]
+    );
+
+    // 6. GetTransactionDetails: wrong tx_id rejected per-upstream so colluding wrong tx_id -> QuorumNotMet.
+    let (s, _) = reduce(
+        s,
+        Event::StartQuery {
+            request_id: RequestId(17),
+            query: ReadRpc::GetTransactionDetails { tx_id: d(55) },
+        },
+    );
+    let wrong_tx_resp = pb_pub::GetTransactionDetailsResponse {
+        result: Some(pb_pub::get_transaction_details_response::Result::Details(
+            pb_pub::TransactionDetails {
+                tx_id: d(99).to_base58(),
+                block_id: Some(pb_hash(h292.block_id())),
+                height: 206_292,
+                timestamp: h292.timestamp(),
+                version: 1,
+                size_bytes: 64,
+                total_input: None,
+                total_output_required: Some(
+                    pb_pub::transaction_details::TotalOutputRequired::TotalOutput(pb_v1::Nicks {
+                        value: 0,
+                    }),
+                ),
+                fee_required: Some(pb_pub::transaction_details::FeeRequired::Fee(
+                    pb_v1::Nicks { value: 0 },
+                )),
+                inputs: vec![],
+                outputs: vec![],
+                parent: Some(pb_hash(h292.parent())),
+            },
+        )),
+    }
+    .encode_to_vec();
+    let (s, _) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(17),
+            upstream: UpstreamId(0),
+            rpc: RpcKind::GetTransactionDetails,
+            bytes: wrong_tx_resp.clone(),
+        },
+    );
+    let (s, _) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(17),
+            upstream: UpstreamId(1),
+            rpc: RpcKind::GetTransactionDetails,
+            bytes: wrong_tx_resp.clone(),
+        },
+    );
+    let (s, c_wrong_tx) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(17),
+            upstream: UpstreamId(2),
+            rpc: RpcKind::GetTransactionDetails,
+            bytes: wrong_tx_resp,
+        },
+    );
+    assert!(matches!(
+        c_wrong_tx.as_slice(),
+        [Card::QueryResolved {
+            request_id: RequestId(17),
+            result: QueryResult::TransactionDetails(QuorumOutcome::QuorumNotMet(qnm)),
+        }] if qnm.ok_count == 0
+    ));
+
+    // 7. Identity::LegacyPubkey balance query rejects NotePayload::V1 replies per-upstream.
+    let legacy_pk = match SchnorrPubkey::from_belts([1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12]) {
+        Ok(pk) => pk,
+        Err(e) => panic!("valid schnorr pubkey: {e}"),
+    };
+    let (s, _) = reduce(
+        s,
+        Event::StartQuery {
+            request_id: RequestId(18),
+            query: ReadRpc::WalletGetBalance {
+                selector: Identity::LegacyPubkey(legacy_pk),
+                limit: 10,
+                max_bytes: 0,
+                page: None,
+            },
+        },
+    );
+    let v1_bal = encode_bal_for_block(206_293, h293.block_id(), 1, 10);
+    let (s, _) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(18),
+            upstream: UpstreamId(0),
+            rpc: RpcKind::WalletGetBalance,
+            bytes: v1_bal.clone(),
+        },
+    );
+    let (s, _) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(18),
+            upstream: UpstreamId(1),
+            rpc: RpcKind::WalletGetBalance,
+            bytes: v1_bal.clone(),
+        },
+    );
+    let (_s, c_legacy_v1) = reduce(
+        s,
+        Event::ProtoFrame {
+            request_id: RequestId(18),
+            upstream: UpstreamId(2),
+            rpc: RpcKind::WalletGetBalance,
+            bytes: v1_bal,
+        },
+    );
+    assert!(matches!(
+        c_legacy_v1.as_slice(),
+        [Card::QueryResolved {
+            request_id: RequestId(18),
+            result: QueryResult::Balance {
+                outcome: QuorumOutcome::QuorumNotMet(qnm),
+                next_cursor: None,
+            },
+        }] if qnm.ok_count == 0
+    ));
 }

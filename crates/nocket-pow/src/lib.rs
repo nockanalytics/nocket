@@ -9,6 +9,7 @@
 extern crate alloc;
 
 mod aipow;
+mod asert;
 mod bignum;
 mod epoch;
 mod error;
@@ -25,8 +26,9 @@ pub use aipow::setup::{
 pub use bignum::{BigNum, Target, Work};
 pub use epoch::{
     epoch_for_height, ConsensusRules, EpochEntry, ProofVersion, SetupTier,
-    AI_POW_ACTIVATION_HEIGHT, CANONICAL_POW_POLYNOMIAL_HEIGHT, EPOCH_TABLE, POW_LEN,
-    PROOF_VERSION_1_START, PROOF_VERSION_2_START, PROOF_VERSION_3_START, ZK_POW_V5_PHASE,
+    AI_POW_ACTIVATION_HEIGHT, CANONICAL_POW_POLYNOMIAL_HEIGHT, CONSENSUS_BATCH_PHASE, EPOCH_TABLE,
+    HARDEN_PHASE, POW_LEN, PROOF_VERSION_1_START, PROOF_VERSION_2_START, PROOF_VERSION_3_START,
+    ZK_ASERT_ACTIVATION_HEIGHT, ZK_POW_V5_PHASE,
 };
 pub use error::{PackError, VerifyError};
 pub use header::{
@@ -42,6 +44,15 @@ pub use zkpow::constraints::{verify_embedded_zk_constraints, ZKPOW_CONSTRAINTS_V
 
 /// Difficulty and work algebra helpers used by consensus verification.
 pub mod work {
+    pub use crate::asert::{
+        asert_next_target, check_epoch_counter_link, check_epoch_counter_value,
+        check_sequence_consensus, check_single_header_consensus, check_timestamp_not_in_future,
+        checkpoint_block_work_lower_bound, exact_regime_anchor_target, max_target_for_kind,
+        AsertRegime, SequenceHeaderRef, ANTI_COMPOUND_WINDOW, ASERT_HALF_LIFE_SECS, ASERT_RADIX,
+        ASERT_RBITS, ASERT_RELATIVE_TOLERANCE_BPS, BLOCKS_PER_EPOCH, MAX_CROSS_LANE_WORK_DROP,
+        MAX_FUTURE_TIMESTAMP_SECS, MAX_UNWINDOWED_CUMULATIVE_EXPANSION,
+        MAX_UNWINDOWED_STEP_EXPANSION, MIN_PAST_BLOCKS, URBIT_DA_UNIX_EPOCH_SECONDS,
+    };
     pub use crate::bignum::{
         block_work, effective_jackpot_threshold, hash_le_target, AI_POW_MAX_CONSENSUS_TARGET,
         MAX_TIP5_ATOM,

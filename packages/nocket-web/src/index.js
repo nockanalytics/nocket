@@ -1,5 +1,5 @@
 // Public barrel for `packages/nocket-web/`.
-export { createNocketClient } from "./client.js";
+export { createNocketClient, moldBroadcastStatusSnapshot } from "./client.js";
 export {
   callGrpcWebUnary,
   composeFilterStatus,
@@ -26,16 +26,25 @@ export {
   runFetchFilterObject,
   runPrivateFilterScan,
 } from "./filters.js";
-export { createMemoryFilterCacheStore, openFilterCacheStore } from "./opfs.js";
+export {
+  createMemoryFilterCacheStore,
+  MAX_STORAGE_SCOPE_LEN,
+  openFilterCacheStore,
+  parseStorageScope,
+} from "./opfs.js";
 export {
   assertVerifiedMatchesManifest,
+  bytesToHex,
   CHECKPOINT_PROOF_HEADER_BYTES,
   composeTimeoutSignal,
+  DEFAULT_MIRROR_FETCH_TIMEOUT_MS,
+  fetchMirrorBytes,
   HEAD_MANIFEST_PATH,
   MANIFEST_NETWORK,
   MAX_CHECKPOINT_ANCHOR_BYTES,
   MAX_CHECKPOINT_BYTES,
   MAX_HEAD_JSON_BYTES,
+  MAX_WASM_BINARY_BYTES,
   moldCheckpointJson,
   moldKernelLimits,
   moldPackPlan,
@@ -45,6 +54,7 @@ export {
   moldWasmCodeError,
   NKC1_MAGIC_BYTES,
   NKC1_PREFIX_KEY_BYTES,
+  nowUnixSecs,
   PackMoldError,
   parseCheckpointBytes,
   parseHeadManifest,
@@ -65,11 +75,13 @@ export {
   createWalletRpcClient,
   decodeCanonicalBase64Std,
   DEFAULT_MAX_SKEW_RETRIES,
+  MAX_CACHED_IDENTITY_COHORTS,
   MAX_PRIVACY_DECOYS,
   MAX_PRIVACY_JITTER_MS,
   MAX_RPC_TIMEOUT_MS,
   MAX_SKEW_RETRIES,
   MAX_STATIC_DECOY_POOL_SIZE,
+  MAX_WALLET_COHORT_IDENTITIES,
   MIN_RPC_TIMEOUT_MS,
   moldBalancePageJson,
   moldBroadcastJson,

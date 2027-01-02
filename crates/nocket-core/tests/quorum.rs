@@ -54,8 +54,8 @@ fn block_summary(height: u64, id_seed: u64, parent_seed: u64) -> BlockSummary {
         block_id: d(id_seed),
         height,
         parent: d(parent_seed),
-        timestamp: 1_000_000 + height,
-        tx_ids: vec![d(height + 10_000)],
+        timestamp: 1_000_000u64.saturating_add(height),
+        tx_ids: vec![d(height.wrapping_add(10_000) % 1_000_000)],
     }
 }
 
@@ -1439,4 +1439,232 @@ fn quorum_blocks_resists_backward_laggard_dos_and_handles_upstream_genesis_curso
         }
         other => panic!("expected Quorum on upstream height-1 genesis cursor, got {other:?}"),
     }
+}
+
+#[test]
+fn quorum_hardening_blocks_stale_resurrection_resists_pow_fresh_dos_and_accepts_positive_k() {
+    use nocket_core::quorum::{quorum_balance_at_tip, quorum_blocks_at_tip};
+
+    let p23 = kofn(2, &[0, 1, 2]);
+    let b400 = block_summary(205_400, 400, 399);
+    let b500 = block_summary(205_500, 500, 499);
+    let b_huge = block_summary(u64::MAX, 999, 998);
+
+    // 1. Unverified quorum_balance (None): 2 at 205_400 + 1 at 205_500 -> HeightSkew (blocks stale resurrection).
+    let bal_stale_replies = vec![
+        UpstreamReply {
+            upstream: UpstreamId(0),
+            outcome: Ok(BalanceReply {
+                snapshot: BalanceSnapshot {
+                    height: 205_400,
+                    block_id: d(400),
+                    notes: vec![],
+                },
+                next_page_token: String::new(),
+            }),
+        },
+        UpstreamReply {
+            upstream: UpstreamId(1),
+            outcome: Ok(BalanceReply {
+                snapshot: BalanceSnapshot {
+                    height: 205_400,
+                    block_id: d(400),
+                    notes: vec![],
+                },
+                next_page_token: String::new(),
+            }),
+        },
+        UpstreamReply {
+            upstream: UpstreamId(2),
+            outcome: Ok(BalanceReply {
+                snapshot: BalanceSnapshot {
+                    height: 205_500,
+                    block_id: d(500),
+                    notes: vec![],
+                },
+                next_page_token: String::new(),
+            }),
+        },
+    ];
+    assert!(matches!(
+        quorum_balance(&bal_stale_replies, &p23, SkewPolicy::default_policy()),
+        QuorumOutcome::HeightSkew(s) if s.window_skew == 100
+    ));
+    // With PoW tip at 205_500, 205_400 is still stale -> HeightSkew.
+    assert!(matches!(
+        quorum_balance_at_tip(&bal_stale_replies, &p23, SkewPolicy::default_policy(), Some(205_500)),
+        QuorumOutcome::HeightSkew(s) if s.window_skew == 100
+    ));
+    // With a stale local PoW tip (205_300 < group 205_400 < outlier 205_500), `abs_diff` MUST NOT
+    // underflow to 0 and falsely suppress the leading-outlier HeightSkew guard.
+    assert!(matches!(
+        quorum_balance_at_tip(&bal_stale_replies, &p23, SkewPolicy::default_policy(), Some(205_300)),
+        QuorumOutcome::HeightSkew(s) if s.window_skew == 100
+    ));
+
+    // 2. PoW-synced 2-of-3 DoS resistance: 2 honest at verified_tip 205_500 + 1 Byzantine claiming u64::MAX.
+    let bal_dos_replies = vec![
+        UpstreamReply {
+            upstream: UpstreamId(0),
+            outcome: Ok(BalanceReply {
+                snapshot: BalanceSnapshot {
+                    height: 205_500,
+                    block_id: d(500),
+                    notes: vec![],
+                },
+                next_page_token: String::new(),
+            }),
+        },
+        UpstreamReply {
+            upstream: UpstreamId(1),
+            outcome: Ok(BalanceReply {
+                snapshot: BalanceSnapshot {
+                    height: 205_500,
+                    block_id: d(500),
+                    notes: vec![],
+                },
+                next_page_token: String::new(),
+            }),
+        },
+        UpstreamReply {
+            upstream: UpstreamId(2),
+            outcome: Ok(BalanceReply {
+                snapshot: BalanceSnapshot {
+                    height: u64::MAX,
+                    block_id: d(999),
+                    notes: vec![],
+                },
+                next_page_token: String::new(),
+            }),
+        },
+    ];
+    assert!(matches!(
+        quorum_balance_at_tip(&bal_dos_replies, &p23, SkewPolicy::default_policy(), Some(205_500)),
+        QuorumOutcome::Quorum(q) if q.value.height == 205_500 && q.agreeing == vec![UpstreamId(0), UpstreamId(1)]
+    ));
+
+    // 3. Same PoW-synced vs unverified behavior on quorum_blocks_at_tip.
+    let blk_stale_replies = vec![
+        UpstreamReply {
+            upstream: UpstreamId(0),
+            outcome: Ok(BlocksReply {
+                page: BlocksSnapshot {
+                    current_height: 205_400,
+                    blocks: vec![b400.clone()],
+                },
+                next_page_token: "t0".into(),
+            }),
+        },
+        UpstreamReply {
+            upstream: UpstreamId(1),
+            outcome: Ok(BlocksReply {
+                page: BlocksSnapshot {
+                    current_height: 205_400,
+                    blocks: vec![b400],
+                },
+                next_page_token: "t1".into(),
+            }),
+        },
+        UpstreamReply {
+            upstream: UpstreamId(2),
+            outcome: Ok(BlocksReply {
+                page: BlocksSnapshot {
+                    current_height: 205_500,
+                    blocks: vec![b500.clone()],
+                },
+                next_page_token: "t2".into(),
+            }),
+        },
+    ];
+    assert!(matches!(
+        quorum_blocks(&blk_stale_replies, &p23, SkewPolicy::default_policy()),
+        QuorumOutcome::HeightSkew(s) if s.window_skew == 100
+    ));
+    assert!(matches!(
+        quorum_blocks_at_tip(&blk_stale_replies, &p23, SkewPolicy::default_policy(), Some(205_300)),
+        QuorumOutcome::HeightSkew(s) if s.window_skew == 100
+    ));
+    let blk_dos_replies = vec![
+        UpstreamReply {
+            upstream: UpstreamId(0),
+            outcome: Ok(BlocksReply {
+                page: BlocksSnapshot {
+                    current_height: 205_500,
+                    blocks: vec![b500.clone()],
+                },
+                next_page_token: "t0".into(),
+            }),
+        },
+        UpstreamReply {
+            upstream: UpstreamId(1),
+            outcome: Ok(BlocksReply {
+                page: BlocksSnapshot {
+                    current_height: 205_500,
+                    blocks: vec![b500],
+                },
+                next_page_token: "t1".into(),
+            }),
+        },
+        UpstreamReply {
+            upstream: UpstreamId(2),
+            outcome: Ok(BlocksReply {
+                page: BlocksSnapshot {
+                    current_height: u64::MAX,
+                    blocks: vec![b_huge],
+                },
+                next_page_token: "t2".into(),
+            }),
+        },
+    ];
+    assert!(matches!(
+        quorum_blocks_at_tip(&blk_dos_replies, &p23, SkewPolicy::default_policy(), Some(205_500)),
+        QuorumOutcome::Quorum(q) if q.value.current_height == 205_500 && q.agreeing == vec![UpstreamId(0), UpstreamId(1)]
+    ));
+
+    // 4. quorum_tx_accepted: 2-of-3 [true, true, false] -> Quorum(true); [true, false, false] -> PropagationSkew.
+    let acc_2_of_3_yes = quorum_tx_accepted(
+        &[
+            UpstreamReply {
+                upstream: UpstreamId(0),
+                outcome: Ok(true),
+            },
+            UpstreamReply {
+                upstream: UpstreamId(1),
+                outcome: Ok(true),
+            },
+            UpstreamReply {
+                upstream: UpstreamId(2),
+                outcome: Ok(false),
+            },
+        ],
+        &p23,
+    );
+    assert!(matches!(
+        acc_2_of_3_yes,
+        QuorumOutcome::Quorum(q) if q.value && q.agreeing == vec![UpstreamId(0), UpstreamId(1)]
+    ));
+    let acc_2_of_3_split = quorum_tx_accepted(
+        &[
+            UpstreamReply {
+                upstream: UpstreamId(0),
+                outcome: Ok(true),
+            },
+            UpstreamReply {
+                upstream: UpstreamId(1),
+                outcome: Ok(false),
+            },
+            UpstreamReply {
+                upstream: UpstreamId(2),
+                outcome: Ok(false),
+            },
+        ],
+        &p23,
+    );
+    assert_eq!(
+        acc_2_of_3_split,
+        QuorumOutcome::PropagationSkew(PropagationSkew {
+            positive: vec![UpstreamId(0)],
+            negative: vec![UpstreamId(1), UpstreamId(2)],
+        })
+    );
 }

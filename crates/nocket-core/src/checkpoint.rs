@@ -11,7 +11,11 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use nocket_pow::work::{block_work, MAX_TIP5_ATOM};
+use nocket_pow::work::{
+    block_work, check_epoch_counter_link, check_epoch_counter_value, check_sequence_consensus,
+    check_timestamp_not_in_future, checkpoint_block_work_lower_bound, SequenceHeaderRef,
+    BLOCKS_PER_EPOCH, MAX_TIP5_ATOM,
+};
 use nocket_pow::{
     split_header_pack as pow_split_header_pack, verify_header_pack as pow_verify_header_pack,
     BigNum, Digest, Header, ProofKind, SplitPack, Target, VerifyError, Work,
@@ -22,6 +26,7 @@ use crate::filter::{
     MAX_FILTERS_PER_BATCH,
 };
 use crate::reducer::{MAX_HEADERS_PER_PACK, MAX_PROOF_PACK_BYTES};
+use crate::rpc::BlockDetails;
 
 pub const NKC1_MAGIC: &[u8; 4] = b"NKC1";
 pub const CHECKPOINT_SCHEMA_VERSION: u16 = 1;
@@ -252,6 +257,9 @@ impl CheckpointAnchor {
         }
         if block_id == parent {
             return Err(CheckpointError::SelfParentCycle);
+        }
+        if check_epoch_counter_value(epoch_counter).is_err() {
+            return Err(CheckpointError::InvalidEpochCounter(epoch_counter));
         }
         if let Some(fa) = filter_anchor {
             if fa.first_height() > height {
@@ -630,6 +638,7 @@ pub enum CheckpointError {
     TargetAboveMax,
     ZeroAccumulatedWork,
     SelfParentCycle,
+    InvalidEpochCounter(u64),
     InvalidFilterAnchorTag(u8),
     UnalignedFilterFirstHeight {
         first_height: u64,
@@ -684,6 +693,9 @@ pub enum CheckpointError {
         expected: FilterHeader,
         observed: FilterHeader,
     },
+    HitBlockMismatch {
+        height: u64,
+    },
     Filter(FilterError),
 }
 
@@ -708,6 +720,10 @@ impl fmt::Display for CheckpointError {
                 write!(f, "checkpoint accumulated_work must be non-zero")
             }
             Self::SelfParentCycle => write!(f, "checkpoint block_id must differ from parent"),
+            Self::InvalidEpochCounter(ep) => write!(
+                f,
+                "checkpoint epoch_counter {ep} is not below BLOCKS_PER_EPOCH ({BLOCKS_PER_EPOCH})"
+            ),
             Self::InvalidFilterAnchorTag(tag) => {
                 write!(f, "invalid NKC1 filter_anchor tag {tag}")
             }
@@ -799,6 +815,12 @@ impl fmt::Display for CheckpointError {
             }
             Self::FilterHeaderMismatch { .. } => {
                 write!(f, "computed filter header does not match checkpoint filter_anchor")
+            }
+            Self::HitBlockMismatch { height } => {
+                write!(
+                    f,
+                    "hit block details at height {height} disagree with pinned checkpoint anchor"
+                )
             }
             Self::Filter(err) => write!(f, "filter chain verification failed: {err}"),
         }
@@ -939,11 +961,20 @@ pub(crate) fn check_split_pack_against_checkpoint(
                 &entry.target,
                 &entry.accumulated_work,
             )?;
+            if entry.timestamp != anchor.timestamp() {
+                return Err(CheckpointError::TimestampMismatch);
+            }
+            if entry.epoch_counter != anchor.epoch_counter() {
+                return Err(CheckpointError::EpochCounterMismatch);
+            }
         }
         CheckpointBindingKind::Extended => {
             let first = split.entries.first().ok_or(CheckpointError::EmptyHeaders)?;
             if first.parent != anchor.block_id() {
                 return Err(CheckpointError::ParentMismatch);
+            }
+            if check_epoch_counter_link(anchor.epoch_counter(), first.epoch_counter).is_err() {
+                return Err(CheckpointError::EpochCounterMismatch);
             }
             verify_work_extension(
                 anchor.accumulated_work(),
@@ -952,6 +983,22 @@ pub(crate) fn check_split_pack_against_checkpoint(
                 &first.target,
                 &first.accumulated_work,
             )?;
+            let anchor_work_lb =
+                checkpoint_block_work_lower_bound(anchor.height(), anchor.target())
+                    .map_err(CheckpointError::Verify)?;
+            let seq_refs: Vec<SequenceHeaderRef<'_>> = split
+                .entries
+                .iter()
+                .map(|e| SequenceHeaderRef {
+                    height: e.height,
+                    timestamp: e.timestamp,
+                    epoch_counter: e.epoch_counter,
+                    pow_kind: e.pow_kind,
+                    target: &e.target,
+                })
+                .collect();
+            check_sequence_consensus(&[], &seq_refs, Some((anchor.height(), &anchor_work_lb)))
+                .map_err(CheckpointError::Verify)?;
         }
     }
     Ok(kind)
@@ -1029,6 +1076,9 @@ pub fn verify_headers_against_checkpoint(
         if cur.parent() != prev.block_id() {
             return Err(CheckpointError::ParentMismatch);
         }
+        if check_epoch_counter_link(prev.epoch_counter(), cur.epoch_counter()).is_err() {
+            return Err(CheckpointError::EpochCounterMismatch);
+        }
         verify_work_extension(
             prev.accumulated_work(),
             cur.height(),
@@ -1084,6 +1134,9 @@ pub fn verify_headers_against_checkpoint(
             if first.parent() != anchor.block_id() {
                 return Err(CheckpointError::ParentMismatch);
             }
+            if check_epoch_counter_link(anchor.epoch_counter(), first.epoch_counter()).is_err() {
+                return Err(CheckpointError::EpochCounterMismatch);
+            }
             verify_work_extension(
                 anchor.accumulated_work(),
                 first.height(),
@@ -1094,6 +1147,31 @@ pub fn verify_headers_against_checkpoint(
         }
     }
 
+    let anchor_work_lb = match kind {
+        CheckpointBindingKind::Extended => Some((
+            anchor.height(),
+            checkpoint_block_work_lower_bound(anchor.height(), anchor.target())
+                .map_err(CheckpointError::Verify)?,
+        )),
+        CheckpointBindingKind::Included => None,
+    };
+    let seq_refs: Vec<SequenceHeaderRef<'_>> = headers
+        .iter()
+        .map(|h| SequenceHeaderRef {
+            height: h.height(),
+            timestamp: h.timestamp(),
+            epoch_counter: h.epoch_counter(),
+            pow_kind: h.pow_kind(),
+            target: h.target(),
+        })
+        .collect();
+    check_sequence_consensus(
+        &[],
+        &seq_refs,
+        anchor_work_lb.as_ref().map(|(h, w)| (*h, w)),
+    )
+    .map_err(CheckpointError::Verify)?;
+
     Ok(CheckpointBinding {
         kind,
         first_height: first.height(),
@@ -1103,11 +1181,10 @@ pub fn verify_headers_against_checkpoint(
     })
 }
 
-/// Verify an untrusted `NPK1` proof pack against `checkpoint`, rejecting envelope, range, and
-/// core-anchor mismatches BEFORE executing STARK verification.
-pub fn verify_pack_against_checkpoint(
+fn verify_pack_against_checkpoint_inner(
     pack_bytes: &[u8],
     checkpoint: &Checkpoint,
+    now_unix_secs: Option<u64>,
 ) -> Result<(Vec<Header>, CheckpointBinding), CheckpointError> {
     checkpoint.verify_proof()?;
     check_npk1_envelope(pack_bytes).map_err(|err| match err {
@@ -1119,10 +1196,34 @@ pub fn verify_pack_against_checkpoint(
     let split = pow_split_header_pack(pack_bytes, MAX_PROOF_PACK_BYTES, MAX_HEADERS_PER_PACK)
         .map_err(CheckpointError::Verify)?;
     let _ = check_split_pack_against_checkpoint(&split, checkpoint)?;
+    if let Some(now) = now_unix_secs {
+        for entry in &split.entries {
+            check_timestamp_not_in_future(entry.timestamp, now).map_err(CheckpointError::Verify)?;
+        }
+    }
 
     let headers = pow_verify_header_pack(pack_bytes, None).map_err(CheckpointError::Verify)?;
     let binding = verify_headers_against_checkpoint(&headers, checkpoint)?;
     Ok((headers, binding))
+}
+
+/// Verify an untrusted `NPK1` proof pack against `checkpoint`, rejecting envelope, range, and
+/// core-anchor mismatches BEFORE executing STARK verification.
+pub fn verify_pack_against_checkpoint(
+    pack_bytes: &[u8],
+    checkpoint: &Checkpoint,
+) -> Result<(Vec<Header>, CheckpointBinding), CheckpointError> {
+    verify_pack_against_checkpoint_inner(pack_bytes, checkpoint, None)
+}
+
+/// Same as [`verify_pack_against_checkpoint`], additionally enforcing the pre-STARK wall-clock
+/// future-timestamp guard (`P0-1`) against `now_unix_secs`.
+pub fn verify_pack_against_checkpoint_at(
+    pack_bytes: &[u8],
+    checkpoint: &Checkpoint,
+    now_unix_secs: u64,
+) -> Result<(Vec<Header>, CheckpointBinding), CheckpointError> {
+    verify_pack_against_checkpoint_inner(pack_bytes, checkpoint, Some(now_unix_secs))
 }
 
 /// Verify a contiguous [`BlockFilter`] slice against `checkpoint`'s [`FilterAnchor`].
@@ -1240,23 +1341,21 @@ pub fn verify_filter_header_against_checkpoint(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FilterBatchBinding {
     NoFilterAnchor,
+    HeaderOnlyIncluded,
     OutOfRange,
     UncheckedWithoutPrev,
     Included { end: FilterHeader },
     Extended { end: FilterHeader },
 }
 
-/// Single-owner `FilterAnchor` batch verification policy shared by `reducer` (`prev = None`) and
-/// `nocket-wasm` (`prev = Some(prev_filter_header)`).
+/// Single-owner checkpoint filter-batch verification policy shared by `reducer` (`prev = None`),
+/// `nocket-proxy`, and `nocket-wasm` (`prev = Some(prev_filter_header)`).
 pub fn verify_filter_batch_for_checkpoint(
     checkpoint: &Checkpoint,
     prev: Option<FilterHeader>,
     filters: &[BlockFilter],
 ) -> Result<FilterBatchBinding, CheckpointError> {
     checkpoint.verify_proof()?;
-    let Some(fa) = checkpoint.anchor().filter_anchor() else {
-        return Ok(FilterBatchBinding::NoFilterAnchor);
-    };
 
     if filters.is_empty() {
         return Err(CheckpointError::Filter(FilterError::EmptyBatch));
@@ -1278,8 +1377,40 @@ pub fn verify_filter_batch_for_checkpoint(
     let (Some(first), Some(last)) = (filters.first(), filters.last()) else {
         return Err(CheckpointError::Filter(FilterError::EmptyBatch));
     };
+    let anchor = checkpoint.anchor();
+    let anchor_h = anchor.height();
     let first_h = first.height();
     let last_h = last.height();
+
+    // Unconditionally check `anchor.height() - 1` against `anchor.parent()` for BOTH
+    // filter-anchored and header-only checkpoints whenever present in this batch.
+    if let Some(prev_h) = anchor_h.checked_sub(1) {
+        if first_h <= prev_h && prev_h <= last_h {
+            let idx = checked_offset(prev_h, first_h)
+                .ok_or(CheckpointError::FilterBlockIdMismatch { height: prev_h })?;
+            let prev_filter = filters
+                .get(idx)
+                .ok_or(CheckpointError::FilterBlockIdMismatch { height: prev_h })?;
+            if prev_filter.block_id() != anchor.parent() {
+                return Err(CheckpointError::FilterBlockIdMismatch { height: prev_h });
+            }
+        }
+    }
+
+    let Some(fa) = anchor.filter_anchor() else {
+        if first_h <= anchor_h && anchor_h <= last_h {
+            let idx = checked_offset(anchor_h, first_h)
+                .ok_or(CheckpointError::FilterBlockIdMismatch { height: anchor_h })?;
+            let anchor_filter = filters
+                .get(idx)
+                .ok_or(CheckpointError::FilterBlockIdMismatch { height: anchor_h })?;
+            if anchor_filter.block_id() != anchor.block_id() {
+                return Err(CheckpointError::FilterBlockIdMismatch { height: anchor_h });
+            }
+            return Ok(FilterBatchBinding::HeaderOnlyIncluded);
+        }
+        return Ok(FilterBatchBinding::NoFilterAnchor);
+    };
 
     if prev == Some(FilterHeader::GENESIS_PREV) && first_h != fa.first_height() {
         return Err(CheckpointError::FilterAnchorFirstHeightMismatch {
@@ -1288,7 +1419,7 @@ pub fn verify_filter_batch_for_checkpoint(
         });
     }
 
-    match classify_binding_range(checkpoint.anchor().height(), first_h, last_h) {
+    match classify_binding_range(anchor_h, first_h, last_h) {
         Some(CheckpointBindingKind::Included) => {
             if first_h < fa.first_height() {
                 return Err(CheckpointError::FilterAnchorFirstHeightMismatch {
@@ -1328,4 +1459,94 @@ pub fn verify_filter_batch_for_checkpoint(
         }
         None => Ok(FilterBatchBinding::OutOfRange),
     }
+}
+
+/// Shared field-level cross-check of [`BlockDetails`] against a [`CheckpointAnchor`] across
+/// `anchor.height() - 1`, all 6 consensus fields at `anchor.height()`, and `anchor.height() + 1`.
+/// Returns `Err((height, field, expected_digest, observed_digest))` on any mismatch.
+pub(crate) fn check_block_details_fields_against_anchor(
+    anchor: &CheckpointAnchor,
+    details: &BlockDetails,
+) -> Result<(), (u64, &'static str, Digest, Digest)> {
+    if details.height.checked_add(1) == Some(anchor.height()) {
+        if details.block_id != anchor.parent() {
+            return Err((
+                details.height,
+                "next_parent",
+                anchor.parent(),
+                details.block_id,
+            ));
+        }
+    } else if details.height == anchor.height() {
+        if details.block_id != anchor.block_id() {
+            return Err((
+                details.height,
+                "block_id",
+                anchor.block_id(),
+                details.block_id,
+            ));
+        }
+        if details.parent != anchor.parent() {
+            return Err((
+                details.height,
+                "parent",
+                anchor.block_id(),
+                details.block_id,
+            ));
+        }
+        if details.timestamp != anchor.timestamp() {
+            return Err((
+                details.height,
+                "timestamp",
+                anchor.block_id(),
+                details.block_id,
+            ));
+        }
+        if details.epoch_counter != anchor.epoch_counter() {
+            return Err((
+                details.height,
+                "epoch_counter",
+                anchor.block_id(),
+                details.block_id,
+            ));
+        }
+        if &details.target != anchor.target() {
+            return Err((
+                details.height,
+                "target",
+                anchor.block_id(),
+                details.block_id,
+            ));
+        }
+        if &details.accumulated_work != anchor.accumulated_work() {
+            return Err((
+                details.height,
+                "accumulated_work",
+                anchor.block_id(),
+                details.block_id,
+            ));
+        }
+    } else if anchor.height().checked_add(1) == Some(details.height)
+        && details.parent != anchor.block_id()
+    {
+        return Err((
+            details.height,
+            "prev_block_id",
+            anchor.block_id(),
+            details.parent,
+        ));
+    }
+    Ok(())
+}
+
+/// Single-owner cross-check of quorum-verified [`BlockDetails`] against a pinned [`Checkpoint`]
+/// across all three exact/adjacent heights (`anchor.height() - 1`, all 6 consensus fields at
+/// `anchor.height()`, and `anchor.height() + 1`).
+pub fn verify_block_details_against_checkpoint(
+    checkpoint: &Checkpoint,
+    details: &BlockDetails,
+) -> Result<(), CheckpointError> {
+    checkpoint.verify_proof()?;
+    check_block_details_fields_against_anchor(checkpoint.anchor(), details)
+        .map_err(|(height, ..)| CheckpointError::HitBlockMismatch { height })
 }

@@ -143,7 +143,9 @@ pub enum QuorumOutcome<T> {
     /// Hard protocol conflict across replying upstreams — NEVER suppressed by skew or partial agreement.
     Divergence(Box<Divergence>),
     /// No hard conflict; replies are split across heights (either two distinct heights/windows each
-    /// reached `>= k`, or no group reached `k` while a `>= k` subset sits within `max_height_skew`).
+    /// reached `>= k`, a single `>= k` group/window lags a leading `Ok` upstream beyond
+    /// `max_height_skew` without PoW-fresh confirmation, or no group reached `k` while a `>= k`
+    /// subset sits within `max_height_skew`).
     HeightSkew(HeightSkew),
     /// No hard conflict; operators disagree on mempool/propagation state (`Confirmed` vs `Pending`,
     /// or `TransactionAccepted` `true` vs `false`) across `>= k` usable replies.
@@ -172,9 +174,9 @@ pub struct HeightSkew {
     /// Sorted `(upstream, observed_height)` across all `Ok` replies.
     pub observed_heights: Vec<(UpstreamId, u64)>,
     /// Observed height span (`hi - lo`): on the Phase 3 path, the minimum span of a `>= k`
-    /// subset (`<= max_allowed_skew`); on the Phase 2 dual-`k` path (two distinct heights/windows
-    /// each reaching `>= k`), the full span across the `>= k` heights (which MAY exceed
-    /// `max_allowed_skew`).
+    /// subset (`<= max_allowed_skew`); on the Phase 2 dual-`k` or leading-outlier skew paths,
+    /// the observed span across the leading height and selected/lower `>= k` height (which MAY
+    /// exceed `max_allowed_skew`).
     pub window_skew: u64,
     pub max_allowed_skew: u64,
 }
@@ -385,6 +387,18 @@ pub(crate) fn evaluate_header_quorum<H: VerifiedHeaderView + Clone + Eq>(
                     left: (id_a, a.clone()),
                     right: (id_b, b.clone()),
                 };
+            } else if ha < hb && b.accumulated_work() <= a.accumulated_work() {
+                return HeaderQuorumInner::Conflict {
+                    height: hb,
+                    left: (id_a, a.clone()),
+                    right: (id_b, b.clone()),
+                };
+            } else if hb < ha && a.accumulated_work() <= b.accumulated_work() {
+                return HeaderQuorumInner::Conflict {
+                    height: ha,
+                    left: (id_a, a.clone()),
+                    right: (id_b, b.clone()),
+                };
             }
         }
     }
@@ -407,7 +421,19 @@ pub(crate) fn evaluate_header_quorum<H: VerifiedHeaderView + Clone + Eq>(
         .collect();
 
     if quorum_groups.len() == 1 {
-        let (_, members) = &quorum_groups[0];
+        let ((group_height, _), members) = &quorum_groups[0];
+        let max_ok_height = oks
+            .iter()
+            .map(|(_, h)| h.height())
+            .max()
+            .unwrap_or(*group_height);
+        if max_ok_height.saturating_sub(*group_height) > skew.max_height_skew {
+            return HeaderQuorumInner::HeightSkew(HeightSkew {
+                observed_heights,
+                window_skew: max_ok_height - *group_height,
+                max_allowed_skew: skew.max_height_skew,
+            });
+        }
         let value = members[0].1.clone();
         let agreeing = members.iter().map(|(id, _)| *id).collect();
         return HeaderQuorumInner::Quorum(QuorumValue {
@@ -477,11 +503,30 @@ pub fn quorum_verified_headers(
     }
 }
 
-/// Evaluate `k-of-n` quorum over `GetBlocks` RPC replies.
+/// Evaluate `k-of-n` quorum over `GetBlocks` RPC replies without a synced PoW tip anchor.
+///
+/// Without a synced PoW tip (`verified_tip_height = None`), `k < n` trades `f = 1` liveness for
+/// stale-snapshot safety: a single leading `Ok` upstream strictly beyond `max_height_skew` above
+/// a `>= k` window fails closed with [`QuorumOutcome::HeightSkew`]. Callers holding a synced PoW
+/// tip should use [`quorum_blocks_at_tip`].
 pub fn quorum_blocks(
     replies: &[UpstreamReply<BlocksReply>],
     k_of_n: &KofN,
     skew: SkewPolicy,
+) -> QuorumOutcome<BlocksSnapshot> {
+    quorum_blocks_at_tip(replies, k_of_n, skew, None)
+}
+
+/// Evaluate `k-of-n` quorum over `GetBlocks` RPC replies with an optional PoW-verified tip height.
+///
+/// When `verified_tip_height` confirms the winning `>= k` window is fresh
+/// (`tip_h.saturating_sub(common_height) <= skew.max_height_skew`), a lone unverified Byzantine
+/// outlier claiming an inflated `current_height` cannot DoS the PoW-fresh quorum.
+pub fn quorum_blocks_at_tip(
+    replies: &[UpstreamReply<BlocksReply>],
+    k_of_n: &KofN,
+    skew: SkewPolicy,
+    verified_tip_height: Option<u64>,
 ) -> QuorumOutcome<BlocksSnapshot> {
     let (oks, failures) = match validate_and_partition(replies, k_of_n) {
         Ok(v) => v,
@@ -684,6 +729,17 @@ pub fn quorum_blocks(
     // Collect winning replies sorted ascending by UpstreamId.
     let common_height = oks[by_height[win_l]].1.page.current_height;
     let hi_height = oks[by_height[win_r]].1.page.current_height;
+    let max_ok_height = oks[by_height[by_height.len() - 1]].1.page.current_height;
+    let confirmed_fresh_by_pow = verified_tip_height
+        .is_some_and(|tip_h| tip_h.abs_diff(common_height) <= skew.max_height_skew);
+    if !confirmed_fresh_by_pow && max_ok_height.saturating_sub(common_height) > skew.max_height_skew
+    {
+        return QuorumOutcome::HeightSkew(HeightSkew {
+            observed_heights,
+            window_skew: max_ok_height - common_height,
+            max_allowed_skew: skew.max_height_skew,
+        });
+    }
     let mut winners: Vec<(UpstreamId, &BlocksReply)> = by_height[win_l..=win_r]
         .iter()
         .map(|&idx| oks[idx])
@@ -830,11 +886,31 @@ fn first_block_slice_diff(
     None
 }
 
-/// Evaluate `k-of-n` quorum over `WalletGetBalance` RPC replies.
+/// Evaluate `k-of-n` quorum over `WalletGetBalance` RPC replies without a synced PoW tip anchor.
+///
+/// Without a synced PoW tip (`verified_tip_height = None`), `k < n` trades `f = 1` liveness for
+/// stale-UTXO safety: a single leading `Ok` upstream strictly beyond `max_height_skew` above a
+/// `>= k` group fails closed with [`QuorumOutcome::HeightSkew`]. Callers holding a synced PoW tip
+/// should use [`quorum_balance_at_tip`].
 pub fn quorum_balance(
     replies: &[UpstreamReply<BalanceReply>],
     k_of_n: &KofN,
     skew: SkewPolicy,
+) -> QuorumOutcome<BalanceSnapshot> {
+    quorum_balance_at_tip(replies, k_of_n, skew, None)
+}
+
+/// Evaluate `k-of-n` quorum over `WalletGetBalance` RPC replies with an optional PoW-verified tip
+/// height.
+///
+/// When `verified_tip_height` confirms the winning `>= k` group is fresh
+/// (`tip_h.saturating_sub(group_height) <= skew.max_height_skew`), a lone unverified Byzantine
+/// outlier claiming an inflated `height` cannot DoS the PoW-fresh quorum.
+pub fn quorum_balance_at_tip(
+    replies: &[UpstreamReply<BalanceReply>],
+    k_of_n: &KofN,
+    skew: SkewPolicy,
+    verified_tip_height: Option<u64>,
 ) -> QuorumOutcome<BalanceSnapshot> {
     let (oks, failures) = match validate_and_partition(replies, k_of_n) {
         Ok(v) => v,
@@ -899,6 +975,23 @@ pub fn quorum_balance(
 
     if quorum_groups.len() == 1 {
         let group = &quorum_groups[0];
+        let group_height = group[0].1.snapshot.height;
+        let max_ok_height = oks
+            .iter()
+            .map(|(_, r)| r.snapshot.height)
+            .max()
+            .unwrap_or(group_height);
+        let confirmed_fresh_by_pow = verified_tip_height
+            .is_some_and(|tip_h| tip_h.abs_diff(group_height) <= skew.max_height_skew);
+        if !confirmed_fresh_by_pow
+            && max_ok_height.saturating_sub(group_height) > skew.max_height_skew
+        {
+            return QuorumOutcome::HeightSkew(HeightSkew {
+                observed_heights,
+                window_skew: max_ok_height - group_height,
+                max_allowed_skew: skew.max_height_skew,
+            });
+        }
         let agreeing = group.iter().map(|(id, _)| *id).collect();
         let next_page_tokens = group
             .iter()
@@ -1145,7 +1238,7 @@ pub fn quorum_tx_accepted(replies: &[UpstreamReply<bool>], k_of_n: &KofN) -> Quo
     }
 
     let k = k_of_n.k();
-    if positive.len() >= k && negative.is_empty() {
+    if positive.len() >= k {
         return QuorumOutcome::Quorum(QuorumValue {
             value: true,
             agreeing: positive,
@@ -1418,5 +1511,73 @@ mod tests {
                 right: (UpstreamId(1), same_height_fork),
             }
         );
+    }
+
+    #[test]
+    fn verified_header_quorum_blocks_stale_group_behind_leading_pow_header_and_keeps_laggard_liveness(
+    ) {
+        let policy = match KofN::new(2, vec![UpstreamId(0), UpstreamId(1), UpstreamId(2)]) {
+            Ok(p) => p,
+            Err(_) => panic!("valid KofN"),
+        };
+        let stale = StubHeader {
+            height: 205_400,
+            block_id: d(400),
+            parent: d(399),
+            work: w(50),
+        };
+        let fresh = StubHeader {
+            height: 205_500,
+            block_id: d(500),
+            parent: d(499),
+            work: w(150),
+        };
+        // 2-of-3 stale group at 205_400 vs 1 PoW-verified header at 205_500 -> HeightSkew (skew=100 > 2).
+        let stale_out = evaluate_header_quorum(
+            &[
+                UpstreamReply {
+                    upstream: UpstreamId(0),
+                    outcome: Ok(stale.clone()),
+                },
+                UpstreamReply {
+                    upstream: UpstreamId(1),
+                    outcome: Ok(stale.clone()),
+                },
+                UpstreamReply {
+                    upstream: UpstreamId(2),
+                    outcome: Ok(fresh.clone()),
+                },
+            ],
+            &policy,
+            SkewPolicy::default_policy(),
+        );
+        assert!(matches!(
+            stale_out,
+            HeaderQuorumInner::HeightSkew(s) if s.window_skew == 100 && s.max_allowed_skew == 2
+        ));
+
+        // 2-of-3 fresh group at 205_500 vs 1 lagging header at 205_400 -> Quorum on [0, 1].
+        let fresh_out = evaluate_header_quorum(
+            &[
+                UpstreamReply {
+                    upstream: UpstreamId(0),
+                    outcome: Ok(fresh.clone()),
+                },
+                UpstreamReply {
+                    upstream: UpstreamId(1),
+                    outcome: Ok(fresh.clone()),
+                },
+                UpstreamReply {
+                    upstream: UpstreamId(2),
+                    outcome: Ok(stale),
+                },
+            ],
+            &policy,
+            SkewPolicy::default_policy(),
+        );
+        assert!(matches!(
+            fresh_out,
+            HeaderQuorumInner::Quorum(q) if q.value == fresh && q.agreeing == vec![UpstreamId(0), UpstreamId(1)]
+        ));
     }
 }

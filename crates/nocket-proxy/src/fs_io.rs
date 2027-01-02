@@ -13,7 +13,7 @@
 //!   Unix) while refusing symlinks at every checked component.
 
 use std::fmt;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -69,6 +69,18 @@ impl fmt::Display for FileReadError {
 
 impl std::error::Error for FileReadError {}
 
+#[cfg(unix)]
+fn is_nofollow_symlink_errno(errno: Option<i32>) -> bool {
+    match errno {
+        Some(libc::ELOOP) => true,
+        #[cfg(target_os = "freebsd")]
+        Some(libc::EMLINK) => true,
+        #[cfg(target_os = "netbsd")]
+        Some(libc::EFTYPE) => true,
+        _ => false,
+    }
+}
+
 /// Strictly bounded regular-file reader that refuses symlinks and non-regular files.
 pub fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8>, FileReadError> {
     let lstat_meta = match fs::symlink_metadata(path) {
@@ -80,9 +92,20 @@ pub fn read_bounded_regular_file(path: &Path, max_bytes: usize) -> Result<Vec<u8
         return Err(FileReadError::SymlinkOrNonRegular);
     }
 
-    let file = match File::open(path) {
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        open_opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = match open_opts.open(path) {
         Ok(f) => f,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Err(FileReadError::NotFound),
+        #[cfg(unix)]
+        Err(err) if is_nofollow_symlink_errno(err.raw_os_error()) => {
+            return Err(FileReadError::SymlinkOrNonRegular);
+        }
         Err(_) => return Err(FileReadError::OpenFailed),
     };
     let open_meta = file.metadata().map_err(|_| FileReadError::OpenFailed)?;
@@ -490,6 +513,20 @@ mod tests {
             }
             assert_eq!(
                 read_bounded_regular_file(&link_path, 64),
+                Err(FileReadError::SymlinkOrNonRegular)
+            );
+
+            let fifo_path = dir.join("pipe.fifo");
+            let status = match std::process::Command::new("mkfifo")
+                .arg(&fifo_path)
+                .status()
+            {
+                Ok(s) => s,
+                Err(e) => panic!("mkfifo: {e}"),
+            };
+            assert!(status.success(), "mkfifo must succeed");
+            assert_eq!(
+                read_bounded_regular_file(&fifo_path, 64),
                 Err(FileReadError::SymlinkOrNonRegular)
             );
         }

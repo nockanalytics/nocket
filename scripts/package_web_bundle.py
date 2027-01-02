@@ -25,23 +25,28 @@ import tomllib
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_FILENAME = "bundle-manifest.json"
 WASM_MAGIC = b"\x00asm\x01\x00\x00\x00"
-FORBIDDEN_WASM_HOST_PATH_PATTERNS = (
+FORBIDDEN_HOST_PATH_PATTERNS = (
     b"/" + b"Users" + b"/",
     b"/" + b"home" + b"/",
     b"\\" + b"Users" + b"\\",
+    b"/root/",
+    b"/tmp/",
+    b"/private/var/",
+    b"/private/tmp/",
+    b"/var/folders/",
     b"/.cargo/",
     b"\\.cargo\\",
     b"/.rustup/",
     b"\\.rustup\\",
 )
 WEB_SOURCE_FILES = (
+    "broadcast_mold.js",
     "client.js",
     "filters.js",
     "index.js",
     "opfs.js",
     "packs.js",
     "sync.js",
-    "verify_worker.js",
     "wallet_rpc.js",
     "worker.js",
 )
@@ -93,18 +98,18 @@ def check_wasm_magic(wasm_path: Path) -> None:
         raise ValueError(f"input wasm lacks valid WebAssembly v1 magic header: {wasm_path}")
 
 
-def check_wasm_no_host_paths(wasm_path: Path) -> None:
-    """Fail closed if a compiled WASM binary embeds unremapped host filesystem paths."""
-    st = os.lstat(wasm_path)
+def check_no_host_paths(path: Path, *, label: str = "artifact") -> None:
+    """Fail closed if a compiled or generated release artifact embeds unremapped host paths."""
+    st = os.lstat(path)
     if not stat.S_ISREG(st.st_mode):
-        raise ValueError(f"wasm artifact must be a regular file: {wasm_path}")
-    data = wasm_path.read_bytes()
+        raise ValueError(f"{label} must be a regular file: {path}")
+    data = path.read_bytes()
     lower = data.lower()
-    for pattern in FORBIDDEN_WASM_HOST_PATH_PATTERNS:
+    for pattern in FORBIDDEN_HOST_PATH_PATTERNS:
         if pattern.lower() in lower:
             raise ValueError(
-                f"refusing wasm artifact containing unremapped host path prefix {pattern.decode('ascii')!r}: "
-                f"{wasm_path} (rebuild with RUSTFLAGS='--remap-path-prefix=$HOME=/home_redacted "
+                f"refusing {label} containing unremapped host path prefix {pattern.decode('ascii')!r}: "
+                f"{path} (rebuild with RUSTFLAGS='--remap-path-prefix=$HOME=/home_redacted "
                 "--remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$HOME/.rustup=/rustup "
                 "--remap-path-prefix=$PWD=/build')"
             )
@@ -145,7 +150,7 @@ def build_bundle(
 ) -> dict:
     pinned_version = read_wasm_bindgen_pin(repo_root)
     check_wasm_magic(wasm_path)
-    check_wasm_no_host_paths(wasm_path)
+    check_no_host_paths(wasm_path, label="input wasm")
     check_wasm_bindgen_version(wasm_bindgen_bin, pinned_version)
 
     web_src_dir = repo_root / "packages" / "nocket-web" / "src"
@@ -186,7 +191,7 @@ def build_bundle(
                 raise ValueError(f"wasm-bindgen did not emit expected artifact: {name}")
             if name.endswith(".wasm"):
                 check_wasm_magic(src)
-                check_wasm_no_host_paths(src)
+            check_no_host_paths(src, label=f"generated bundle artifact ({name})")
             shutil.copyfile(src, out_dir / name)
 
     for name in WEB_SOURCE_FILES:
@@ -284,7 +289,8 @@ def verify_bundle(bundle_dir: Path, repo_root: Path = REPO_ROOT) -> dict:
             )
         if rel.endswith(".wasm"):
             check_wasm_magic(target)
-            check_wasm_no_host_paths(target)
+        if rel in GENERATED_WASM_FILES:
+            check_no_host_paths(target, label=f"bundle artifact ({rel})")
 
     return manifest
 

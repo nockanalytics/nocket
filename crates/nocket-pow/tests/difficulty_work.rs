@@ -146,13 +146,21 @@ fn zk_block_work_block_work_dispatch_and_digest_to_bignum() {
         Ok(Work::new(one_bn))
     );
 
-    // target == 0 -> Work == MAX_TIP5_ATOM
+    // target == 0 -> TargetIsZero (both ZkPow and AiPow refuse zero target)
     let Ok(zero_bn) = BigNum::from_le_bytes(&[0]) else {
         panic!("canonical 0");
     };
     assert_eq!(
-        block_work(ZK_POW_V5_PHASE, ProofKind::ZkPow, &Target::new(zero_bn)),
-        Ok(Work::new(max_bn.clone()))
+        block_work(
+            ZK_POW_V5_PHASE,
+            ProofKind::ZkPow,
+            &Target::new(zero_bn.clone())
+        ),
+        Err(VerifyError::TargetIsZero)
+    );
+    assert_eq!(
+        block_work(ZK_POW_V5_PHASE, ProofKind::AiPow, &Target::new(zero_bn)),
+        Err(VerifyError::TargetIsZero)
     );
 
     // target > MAX_TIP5_ATOM -> TargetAboveMax
@@ -211,4 +219,344 @@ fn proof_version_for_height_matches_every_consensus_boundary() {
     for (h, expected) in cases {
         assert_eq!(ProofVersion::for_height(h), expected, "height {h}");
     }
+}
+
+#[test]
+fn asert_math_regime_anchors_epoch_timestamps_and_anti_compounding_guards() {
+    use nocket_pow::work::{
+        asert_next_target, check_epoch_counter_link, check_epoch_counter_value,
+        check_sequence_consensus, check_single_header_consensus, check_timestamp_not_in_future,
+        checkpoint_block_work_lower_bound, exact_regime_anchor_target, max_target_for_kind,
+        AsertRegime, SequenceHeaderRef, ASERT_HALF_LIFE_SECS, BLOCKS_PER_EPOCH,
+        MAX_FUTURE_TIMESTAMP_SECS, URBIT_DA_UNIX_EPOCH_SECONDS,
+    };
+    use nocket_pow::{CONSENSUS_BATCH_PHASE, HARDEN_PHASE};
+
+    fn ok<T, E: core::fmt::Debug>(res: Result<T, E>, msg: &str) -> T {
+        match res {
+            Ok(v) => v,
+            Err(e) => panic!("{msg}: {e:?}"),
+        }
+    }
+    fn some<T>(opt: Option<T>, msg: &str) -> T {
+        match opt {
+            Some(v) => v,
+            None => panic!("{msg}"),
+        }
+    }
+
+    // 1. Epoch counter bounds & 2015 -> 0 wrap.
+    assert_eq!(check_epoch_counter_value(0), Ok(()));
+    assert_eq!(check_epoch_counter_value(BLOCKS_PER_EPOCH - 1), Ok(()));
+    assert_eq!(
+        check_epoch_counter_value(BLOCKS_PER_EPOCH),
+        Err(VerifyError::InvalidEpochCounter(BLOCKS_PER_EPOCH))
+    );
+    assert_eq!(check_epoch_counter_link(0, 1), Ok(()));
+    assert_eq!(check_epoch_counter_link(BLOCKS_PER_EPOCH - 1, 0), Ok(()));
+    assert_eq!(
+        check_epoch_counter_link(BLOCKS_PER_EPOCH - 1, 1),
+        Err(VerifyError::ContinuityEpochCounterMismatch)
+    );
+    assert_eq!(
+        check_epoch_counter_link(7, 9),
+        Err(VerifyError::ContinuityEpochCounterMismatch)
+    );
+
+    // 2. Wall-clock future timestamp guard (Urbit @da bit-63 safe).
+    let now_unix = 1_800_000_000u64;
+    let exact_limit = URBIT_DA_UNIX_EPOCH_SECONDS + now_unix + MAX_FUTURE_TIMESTAMP_SECS;
+    assert_eq!(check_timestamp_not_in_future(exact_limit, now_unix), Ok(()));
+    assert_eq!(
+        check_timestamp_not_in_future(exact_limit + 1, now_unix),
+        Err(VerifyError::TimestampTooFarInFuture)
+    );
+    assert_eq!(
+        check_timestamp_not_in_future(u64::MAX, now_unix),
+        Err(VerifyError::TimestampTooFarInFuture)
+    );
+
+    // 3. Exact ASERT single-step transitions:
+    let mut base_bytes = [0u8; 25];
+    base_bytes[24] = 0x10; // 16 * 2^192
+    let base_bn = ok(BigNum::from_le_bytes(&base_bytes), "base target");
+    let base_target = Target::new(base_bn.clone());
+    assert_eq!(
+        asert_next_target(&base_target, 214, 214, ProofKind::AiPow),
+        Ok(base_bn)
+    );
+    let mut doubled_bytes = [0u8; 25];
+    doubled_bytes[24] = 0x20;
+    let doubled_bn = ok(BigNum::from_le_bytes(&doubled_bytes), "2x target");
+    assert_eq!(
+        asert_next_target(
+            &base_target,
+            214 + i128::from(ASERT_HALF_LIFE_SECS),
+            214,
+            ProofKind::AiPow
+        ),
+        Ok(doubled_bn)
+    );
+    let mut halved_bytes = [0u8; 25];
+    halved_bytes[24] = 0x08;
+    let halved_bn = ok(BigNum::from_le_bytes(&halved_bytes), "0.5x target");
+    assert_eq!(
+        asert_next_target(
+            &base_target,
+            214 - i128::from(ASERT_HALF_LIFE_SECS),
+            214,
+            ProofKind::AiPow
+        ),
+        Ok(halved_bn)
+    );
+    let max_zk = max_target_for_kind(ProofKind::ZkPow);
+    let max_ai = max_target_for_kind(ProofKind::AiPow);
+    assert_eq!(
+        asert_next_target(
+            &base_target,
+            214 + 140 * i128::from(ASERT_HALF_LIFE_SECS),
+            214,
+            ProofKind::ZkPow
+        ),
+        Ok(max_zk)
+    );
+    assert_eq!(
+        asert_next_target(
+            &base_target,
+            214 + 80 * i128::from(ASERT_HALF_LIFE_SECS),
+            214,
+            ProofKind::AiPow
+        ),
+        Ok(max_ai.clone())
+    );
+    assert_eq!(
+        asert_next_target(
+            &base_target,
+            -(400 * i128::from(ASERT_HALF_LIFE_SECS)),
+            214,
+            ProofKind::AiPow
+        ),
+        Ok(ok(BigNum::from_le_bytes(&[1]), "one"))
+    );
+
+    // 4. Stateless exact regime activation anchors refuse zero-work forgery at R.
+    for (act_h, kind) in [
+        (PROOF_VERSION_3_START, ProofKind::ZkPow),
+        (AI_POW_ACTIVATION_HEIGHT, ProofKind::ZkPow),
+        (AI_POW_ACTIVATION_HEIGHT, ProofKind::AiPow),
+        (ZK_POW_V5_PHASE, ProofKind::ZkPow),
+        (ZK_POW_V5_PHASE, ProofKind::AiPow),
+        (HARDEN_PHASE, ProofKind::ZkPow),
+        (HARDEN_PHASE, ProofKind::AiPow),
+        (CONSENSUS_BATCH_PHASE, ProofKind::ZkPow),
+        (CONSENSUS_BATCH_PHASE, ProofKind::AiPow),
+    ] {
+        let regime = AsertRegime::for_height(act_h);
+        let expected = some(exact_regime_anchor_target(regime, kind), "exact anchor");
+        assert_eq!(
+            check_single_header_consensus(act_h, 0, kind, &expected),
+            Ok(())
+        );
+        let forged_max = Target::new(max_target_for_kind(kind));
+        assert_eq!(
+            check_single_header_consensus(act_h, 0, kind, &forged_max),
+            Err(VerifyError::TargetOutOfAsertBounds)
+        );
+    }
+
+    // 4b. Second puzzle debut block after activation height R must also match exact anchor target.
+    let anchor_170k_zk = some(
+        exact_regime_anchor_target(AsertRegime::ConsensusBatch, ProofKind::ZkPow),
+        "zk",
+    );
+    let anchor_170k_ai = some(
+        exact_regime_anchor_target(AsertRegime::ConsensusBatch, ProofKind::AiPow),
+        "ai",
+    );
+    let max_ai_target = Target::new(max_ai);
+    let base_ts = URBIT_DA_UNIX_EPOCH_SECONDS + 1_790_000_000;
+    let seq_debut_bad = [
+        SequenceHeaderRef {
+            height: CONSENSUS_BATCH_PHASE,
+            timestamp: base_ts,
+            epoch_counter: 0,
+            pow_kind: ProofKind::ZkPow,
+            target: &anchor_170k_zk,
+        },
+        SequenceHeaderRef {
+            height: CONSENSUS_BATCH_PHASE + 1,
+            timestamp: base_ts + 200,
+            epoch_counter: 1,
+            pow_kind: ProofKind::AiPow,
+            target: &max_ai_target,
+        },
+    ];
+    assert_eq!(
+        check_sequence_consensus(&[], &seq_debut_bad, None),
+        Err(VerifyError::TargetOutOfAsertBounds)
+    );
+    let seq_debut_ok = [
+        seq_debut_bad[0],
+        SequenceHeaderRef {
+            target: &anchor_170k_ai,
+            ..seq_debut_bad[1]
+        },
+    ];
+    assert_eq!(check_sequence_consensus(&[], &seq_debut_ok, None), Ok(()));
+
+    // 5. MTP-11 timestamp monotonicity (6..10 partial lower bound).
+    let mut seq_mtp = Vec::new();
+    for i in 0..7u64 {
+        seq_mtp.push(SequenceHeaderRef {
+            height: 206_000 + i,
+            timestamp: base_ts + i * 214,
+            epoch_counter: i,
+            pow_kind: ProofKind::AiPow,
+            target: &anchor_170k_ai,
+        });
+    }
+    assert_eq!(check_sequence_consensus(&[], &seq_mtp, None), Ok(()));
+    seq_mtp[6].timestamp = base_ts - 1;
+    assert_eq!(
+        check_sequence_consensus(&[], &seq_mtp, None),
+        Err(VerifyError::TimestampBelowMedian)
+    );
+
+    // 6. Anti-compounding cross-lane work-collapse guard:
+    let ai_w = ok(
+        checkpoint_block_work_lower_bound(206_000, &anchor_170k_ai),
+        "ai work",
+    );
+    let zk_easy_30x = ok(
+        asert_next_target(
+            &anchor_170k_zk,
+            500 + 5 * i128::from(ASERT_HALF_LIFE_SECS),
+            500,
+            ProofKind::ZkPow,
+        ),
+        "32x zk",
+    );
+    let zk_easy_target = Target::new(zk_easy_30x);
+    let ai_collapsed_bn = ok(
+        asert_next_target(
+            &anchor_170k_ai,
+            214 + 11 * i128::from(ASERT_HALF_LIFE_SECS),
+            214,
+            ProofKind::AiPow,
+        ),
+        "2048x ai",
+    );
+    let ai_collapsed_target = Target::new(ai_collapsed_bn);
+    let hop_seq = [
+        SequenceHeaderRef {
+            height: 206_001,
+            timestamp: base_ts + 214,
+            epoch_counter: 1,
+            pow_kind: ProofKind::ZkPow,
+            target: &zk_easy_target,
+        },
+        SequenceHeaderRef {
+            height: 206_002,
+            timestamp: base_ts + 428,
+            epoch_counter: 2,
+            pow_kind: ProofKind::AiPow,
+            target: &ai_collapsed_target,
+        },
+    ];
+    assert_eq!(
+        check_sequence_consensus(&[], &hop_seq, Some((206_000, &ai_w))),
+        Err(VerifyError::WorkCollapseDetected)
+    );
+
+    // 7. Anti-compounding same-puzzle unwindowed expansion (> 4x single step or > 16x cumulative rejected).
+    let ai_8x = Target::new(ok(
+        asert_next_target(
+            &anchor_170k_ai,
+            214 + 3 * i128::from(ASERT_HALF_LIFE_SECS),
+            214,
+            ProofKind::AiPow,
+        ),
+        "8x ai",
+    ));
+    let single_step_bad = [
+        SequenceHeaderRef {
+            height: 206_000,
+            timestamp: base_ts,
+            epoch_counter: 0,
+            pow_kind: ProofKind::AiPow,
+            target: &anchor_170k_ai,
+        },
+        SequenceHeaderRef {
+            height: 206_001,
+            timestamp: base_ts + 214,
+            epoch_counter: 1,
+            pow_kind: ProofKind::AiPow,
+            target: &ai_8x,
+        },
+    ];
+    assert_eq!(
+        check_sequence_consensus(&[], &single_step_bad, None),
+        Err(VerifyError::TargetOutOfAsertBounds)
+    );
+    let ai_3x_1 = Target::new(ok(
+        asert_next_target(
+            &anchor_170k_ai,
+            214 + (i128::from(ASERT_HALF_LIFE_SECS) * 3) / 2,
+            214,
+            ProofKind::AiPow,
+        ),
+        "3x1",
+    ));
+    let ai_3x_2 = Target::new(ok(
+        asert_next_target(
+            &ai_3x_1,
+            214 + (i128::from(ASERT_HALF_LIFE_SECS) * 3) / 2,
+            214,
+            ProofKind::AiPow,
+        ),
+        "3x2",
+    ));
+    let ai_3x_3 = Target::new(ok(
+        asert_next_target(
+            &ai_3x_2,
+            214 + (i128::from(ASERT_HALF_LIFE_SECS) * 3) / 2,
+            214,
+            ProofKind::AiPow,
+        ),
+        "3x3",
+    ));
+    let compound_bad = [
+        SequenceHeaderRef {
+            height: 206_000,
+            timestamp: base_ts,
+            epoch_counter: 0,
+            pow_kind: ProofKind::AiPow,
+            target: &anchor_170k_ai,
+        },
+        SequenceHeaderRef {
+            height: 206_001,
+            timestamp: base_ts + 214,
+            epoch_counter: 1,
+            pow_kind: ProofKind::AiPow,
+            target: &ai_3x_1,
+        },
+        SequenceHeaderRef {
+            height: 206_002,
+            timestamp: base_ts + 428,
+            epoch_counter: 2,
+            pow_kind: ProofKind::AiPow,
+            target: &ai_3x_2,
+        },
+        SequenceHeaderRef {
+            height: 206_003,
+            timestamp: base_ts + 642,
+            epoch_counter: 3,
+            pow_kind: ProofKind::AiPow,
+            target: &ai_3x_3,
+        },
+    ];
+    assert_eq!(
+        check_sequence_consensus(&[], &compound_bad, None),
+        Err(VerifyError::TargetOutOfAsertBounds)
+    );
 }

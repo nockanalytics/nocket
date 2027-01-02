@@ -23,6 +23,11 @@ import tarfile
 import tomllib
 from pathlib import Path
 
+try:
+    from package_web_bundle import check_no_host_paths
+except ModuleNotFoundError:
+    from scripts.package_web_bundle import check_no_host_paths
+
 
 @dataclasses.dataclass(frozen=True)
 class TargetBinarySpec:
@@ -168,6 +173,16 @@ def _normalized_tarinfo(
     return info
 
 
+def _require_real_dir(path: Path, label: str) -> os.stat_result:
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        raise ValueError(f"{label} not found: {path}") from exc
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"{label} must be a real directory (symlinks/non-dirs refused): {path}")
+    return st
+
+
 def package_release(
     *,
     tag: str,
@@ -181,8 +196,10 @@ def package_release(
         raise ValueError(
             f"source_date_epoch {source_date_epoch} out of USTAR range 0..={USTAR_MAX_MTIME}"
         )
+    _require_real_dir(repo_root, "repo_root")
     validated_tag = resolve_and_validate_tag(repo_root / "Cargo.toml", tag)
     verify_binary_header(binary_path, target)
+    check_no_host_paths(binary_path, label="release binary")
 
     entries: list[tuple[str, Path, int]] = []
     for doc in DOC_FILES:
@@ -192,8 +209,15 @@ def package_release(
     entries.append((BINARY_ARCHIVE_NAME, binary_path, 0o755))
     entries.sort(key=lambda item: item[0])
 
-    out_dir.mkdir(parents=True, exist_ok=True)
+    if out_dir.exists() or out_dir.is_symlink():
+        _require_real_dir(out_dir, "out_dir")
+    else:
+        out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / archive_name(validated_tag, target)
+    if out_path.exists() or out_path.is_symlink():
+        out_st = os.lstat(out_path)
+        if stat.S_ISLNK(out_st.st_mode) or not stat.S_ISREG(out_st.st_mode):
+            raise ValueError(f"refusing symlink or non-regular output archive path: {out_path}")
     root_name = f"nocket-{validated_tag}-{target}"
 
     with out_path.open("wb") as raw_fh:
@@ -233,8 +257,7 @@ def package_release(
 
 def generate_checksums(*, tag: str, dist_dir: Path, cargo_toml: Path) -> Path:
     validated_tag = resolve_and_validate_tag(cargo_toml, tag)
-    if not dist_dir.is_dir() or dist_dir.is_symlink():
-        raise ValueError(f"dist_dir must be a real directory: {dist_dir}")
+    _require_real_dir(dist_dir, "dist_dir")
 
     expected = sorted(archive_name(validated_tag, t) for t in TARGETS)
     actual = sorted(entry.name for entry in os.scandir(dist_dir))

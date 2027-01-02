@@ -2192,3 +2192,105 @@ fn t11_plan_pack_unverified_suffix_skips_pre_checkpoint_and_cached_headers_with_
     assert_eq!(reloaded_warm.verified_header_count(), 2);
     assert_eq!(reloaded_warm.verified_tip(), baseline.verified_tip());
 }
+
+#[test]
+fn t12_header_only_filter_batch_and_block_details_checkpoint_checks() {
+    use nocket_core::checkpoint::{
+        verify_block_details_against_checkpoint, verify_filter_batch_for_checkpoint,
+        FilterBatchBinding,
+    };
+    use nocket_core::rpc::{BlockDetails, CoinbaseSplit};
+
+    let b_99 = digest(99);
+    let b_100 = digest(100);
+    let b_101 = digest(101);
+    let cp = Checkpoint::new(
+        ok(
+            CheckpointAnchor::new(
+                Network::Mainnet,
+                40_100,
+                b_100,
+                b_99,
+                170_141_183_460_469_231,
+                12,
+                target(&[0x42]),
+                work(&[0x99, 0x01]),
+                None,
+            ),
+            "header-only anchor",
+        ),
+        CheckpointProof::Pinned,
+    );
+    let stark_cp = Checkpoint::new(
+        cp.anchor().clone(),
+        CheckpointProof::StarkV1(ok(StarkV1Proof::new(vec![0xab; 16]), "stark")),
+    );
+
+    let f_99 = ok(BlockFilter::encode(40_099, b_99, &[]), "f_99");
+    let f_100 = ok(BlockFilter::encode(40_100, b_100, &[]), "f_100");
+    let f_101 = ok(BlockFilter::encode(40_101, b_101, &[]), "f_101");
+    let f_99_bad = ok(BlockFilter::encode(40_099, digest(777), &[]), "f_99_bad");
+    let f_100_bad = ok(BlockFilter::encode(40_100, digest(888), &[]), "f_100_bad");
+
+    assert_eq!(
+        verify_filter_batch_for_checkpoint(
+            &cp,
+            None,
+            &[f_99.clone(), f_100.clone(), f_101.clone()]
+        ),
+        Ok(FilterBatchBinding::HeaderOnlyIncluded)
+    );
+    assert_eq!(
+        verify_filter_batch_for_checkpoint(&cp, None, core::slice::from_ref(&f_101)),
+        Ok(FilterBatchBinding::NoFilterAnchor)
+    );
+    assert_eq!(
+        verify_filter_batch_for_checkpoint(&cp, None, &[f_99_bad, f_100.clone()]),
+        Err(CheckpointError::FilterBlockIdMismatch { height: 40_099 })
+    );
+    assert_eq!(
+        verify_filter_batch_for_checkpoint(&cp, None, &[f_99, f_100_bad]),
+        Err(CheckpointError::FilterBlockIdMismatch { height: 40_100 })
+    );
+
+    let exact = BlockDetails {
+        block_id: b_100,
+        height: 40_100,
+        parent: b_99,
+        pow_present: true,
+        timestamp: cp.anchor().timestamp(),
+        epoch_counter: cp.anchor().epoch_counter(),
+        target: cp.anchor().target().clone(),
+        accumulated_work: cp.anchor().accumulated_work().clone(),
+        tx_ids: Vec::new(),
+        coinbase: CoinbaseSplit::V1(Vec::new()),
+        msg_raw: Vec::new(),
+        version: 1,
+    };
+    // StarkV1 proof-gate-first on verify_block_details_against_checkpoint.
+    assert_eq!(
+        verify_block_details_against_checkpoint(&stark_cp, &exact),
+        Err(CheckpointError::UnsupportedProofKind)
+    );
+    assert_eq!(verify_block_details_against_checkpoint(&cp, &exact), Ok(()));
+    let mut bad_ts = exact.clone();
+    bad_ts.timestamp += 1;
+    assert_eq!(
+        verify_block_details_against_checkpoint(&cp, &bad_ts),
+        Err(CheckpointError::HitBlockMismatch { height: 40_100 })
+    );
+    let mut bad_prev = exact.clone();
+    bad_prev.height = 40_099;
+    bad_prev.block_id = digest(999);
+    assert_eq!(
+        verify_block_details_against_checkpoint(&cp, &bad_prev),
+        Err(CheckpointError::HitBlockMismatch { height: 40_099 })
+    );
+    let mut bad_next = exact;
+    bad_next.height = 40_101;
+    bad_next.parent = digest(999);
+    assert_eq!(
+        verify_block_details_against_checkpoint(&cp, &bad_next),
+        Err(CheckpointError::HitBlockMismatch { height: 40_101 })
+    );
+}

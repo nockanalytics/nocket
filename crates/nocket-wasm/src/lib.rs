@@ -50,8 +50,8 @@ pub use filters::{
     MAX_CONCURRENT_TX_ROUNDS,
 };
 pub use grpc_web::{
-    frame_grpc_web_data, GrpcWebError, MAX_GRPC_WEB_REQUEST_BYTES, MAX_GRPC_WEB_RESPONSE_BYTES,
-    MAX_GRPC_WEB_TRAILERS_BYTES,
+    frame_grpc_web_data, GrpcWebError, HttpGrpcStatus, MAX_GRPC_WEB_REQUEST_BYTES,
+    MAX_GRPC_WEB_RESPONSE_BYTES, MAX_GRPC_WEB_TRAILERS_BYTES,
 };
 pub use vane::{
     decode_checkpoint_json as vane_decode_checkpoint_json,
@@ -142,6 +142,17 @@ impl NocketPackPlan {
     pub fn entry_pack(&self, index: u32) -> Result<Vec<u8>, JsValue> {
         self.inner
             .entry_pack(index)
+            .map_err(|err| JsValue::from_str(&err))
+    }
+
+    #[wasm_bindgen(js_name = checkTimestampsNotInFuture)]
+    pub fn check_timestamps_not_in_future(
+        &self,
+        request_id: u32,
+        now_unix_secs: u64,
+    ) -> Result<(), JsValue> {
+        self.inner
+            .check_timestamps_not_in_future(request_id, now_unix_secs)
             .map_err(|err| JsValue::from_str(&err))
     }
 
@@ -370,10 +381,12 @@ impl NocketFilterScanner {
         &mut self,
         upstream_id: u16,
         grpc_web_bytes: &[u8],
-        http_grpc_status_ok: bool,
+        http_grpc_status: &str,
     ) -> Result<(), JsValue> {
+        let status = HttpGrpcStatus::parse_tag(http_grpc_status)
+            .map_err(|err| JsValue::from_str(&ScannerError::GrpcWeb(err).to_json()))?;
         self.inner
-            .push_block_details_frame(upstream_id, grpc_web_bytes, http_grpc_status_ok)
+            .push_block_details_frame(upstream_id, grpc_web_bytes, status)
             .map_err(|err| JsValue::from_str(&err.to_json()))
     }
 
@@ -401,10 +414,12 @@ impl NocketFilterScanner {
         tx_index: u32,
         upstream_id: u16,
         grpc_web_bytes: &[u8],
-        http_grpc_status_ok: bool,
+        http_grpc_status: &str,
     ) -> Result<(), JsValue> {
+        let status = HttpGrpcStatus::parse_tag(http_grpc_status)
+            .map_err(|err| JsValue::from_str(&ScannerError::GrpcWeb(err).to_json()))?;
         self.inner
-            .push_tx_details_frame(tx_index, upstream_id, grpc_web_bytes, http_grpc_status_ok)
+            .push_tx_details_frame(tx_index, upstream_id, grpc_web_bytes, status)
             .map_err(|err| JsValue::from_str(&err.to_json()))
     }
 
@@ -430,7 +445,7 @@ impl NocketFilterScanner {
     #[wasm_bindgen(js_name = commitHitBlock)]
     pub fn commit_hit_block(&mut self, verifier: &NocketWasm) -> Result<String, JsValue> {
         self.inner
-            .commit_hit_block(|h| verifier.verified_header(h))
+            .commit_hit_block(verifier.checkpoint(), |h| verifier.verified_header(h))
             .map_err(|err| JsValue::from_str(&err.to_json()))
     }
 
@@ -497,10 +512,12 @@ impl NocketBalanceRound {
         &mut self,
         upstream_id: u16,
         grpc_web_bytes: &[u8],
-        http_grpc_status_ok: bool,
+        http_grpc_status: &str,
     ) -> Result<(), JsValue> {
+        let status = HttpGrpcStatus::parse_tag(http_grpc_status)
+            .map_err(|err| JsValue::from_str(&WalletVaneError::GrpcWeb(err).to_json()))?;
         self.inner
-            .push_frame(upstream_id, grpc_web_bytes, http_grpc_status_ok)
+            .push_frame(upstream_id, grpc_web_bytes, status)
             .map_err(|err| JsValue::from_str(&err.to_json()))
     }
 
@@ -515,6 +532,16 @@ impl NocketBalanceRound {
     pub fn finalize_page(&mut self) -> Result<String, JsValue> {
         self.inner
             .finalize_page()
+            .map_err(|err| JsValue::from_str(&err.to_json()))
+    }
+
+    #[wasm_bindgen(js_name = finalizePageWithVerifier)]
+    pub fn finalize_page_with_verifier(
+        &mut self,
+        verifier: &NocketWasm,
+    ) -> Result<String, JsValue> {
+        self.inner
+            .finalize_page_with_verifier(&verifier.inner)
             .map_err(|err| JsValue::from_str(&err.to_json()))
     }
 
@@ -546,10 +573,12 @@ impl NocketBroadcastRound {
         &mut self,
         upstream_id: u16,
         grpc_web_bytes: &[u8],
-        http_grpc_status_ok: bool,
+        http_grpc_status: &str,
     ) -> Result<(), JsValue> {
+        let status = HttpGrpcStatus::parse_tag(http_grpc_status)
+            .map_err(|err| JsValue::from_str(&WalletVaneError::GrpcWeb(err).to_json()))?;
         self.inner
-            .push_frame(upstream_id, grpc_web_bytes, http_grpc_status_ok)
+            .push_frame(upstream_id, grpc_web_bytes, status)
             .map_err(|err| JsValue::from_str(&err.to_json()))
     }
 
@@ -588,10 +617,12 @@ impl NocketTxAcceptedRound {
         &mut self,
         upstream_id: u16,
         grpc_web_bytes: &[u8],
-        http_grpc_status_ok: bool,
+        http_grpc_status: &str,
     ) -> Result<(), JsValue> {
+        let status = HttpGrpcStatus::parse_tag(http_grpc_status)
+            .map_err(|err| JsValue::from_str(&WalletVaneError::GrpcWeb(err).to_json()))?;
         self.inner
-            .push_frame(upstream_id, grpc_web_bytes, http_grpc_status_ok)
+            .push_frame(upstream_id, grpc_web_bytes, status)
             .map_err(|err| JsValue::from_str(&err.to_json()))
     }
 

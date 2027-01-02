@@ -112,7 +112,7 @@ impl UpstreamCfg {
             page1_note: (d(10), d(110), 100_000, "p1".to_owned()),
             page1_token: bal_tok.to_owned(),
             expected_page2_token: bal_tok.to_owned(),
-            page2_note: (d(20), d(220), 250_000, "p2".to_owned()),
+            page2_note: (d(10), d(220), 250_000, "p2".to_owned()),
             balance_block_id: d(500),
             send_tx_ok: true,
             send_tx_err_msg: String::new(),
@@ -539,7 +539,7 @@ async fn wallet_autopager_paginates_disjoint_pages_and_rejects_cross_session_cur
     assert_eq!(pages, 2);
     assert_eq!(all_notes.len(), 2);
     assert_eq!(all_notes[0].name, Some(pb_name(d(10), d(110))));
-    assert_eq!(all_notes[1].name, Some(pb_name(d(20), d(220))));
+    assert_eq!(all_notes[1].name, Some(pb_name(d(10), d(220))));
 
     let total_nicks: u64 = all_notes
         .iter()

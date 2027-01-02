@@ -78,6 +78,8 @@ const SAMPLE_LIMITS = moldKernelLimits(
       "unsupported_legacy_pubkey",
       "inconsistent_field",
       "too_many_balance_pages",
+      "verified_header_mismatch",
+      "stale_balance_snapshot",
     ],
   })
 );
@@ -322,10 +324,69 @@ test("parseWalletRpcConfig enforces required privacy, canonical origins, and dec
   );
   assert.equal(validStatic.privacy.decoys, 2);
   assert.equal(validStatic.privacy.jitterMs, 0);
+  assert.equal(validStatic.maxSkewRetries, 0, "static_pool must default maxSkewRetries to 0");
+  assert.equal(validOff.maxSkewRetries, 3, "mode=off preserves DEFAULT_MAX_SKEW_RETRIES");
+
+  const validWithIdentities = parseWalletRpcConfig(
+    {
+      rpcOrigins: ["https://rpc1.example"],
+      requiredK: 1,
+      privacy: {
+        mode: "static_pool",
+        decoys: 2,
+        jitterMs: 0,
+        decoyPool: [DIGEST_A, DIGEST_B, DIGEST_C, DIGEST_D, DIGEST_E],
+        walletIdentities: [DIGEST_E, DIGEST_A],
+      },
+    },
+    SAMPLE_LIMITS
+  );
+  assert.deepEqual(validWithIdentities.privacy.walletIdentities, [DIGEST_E, DIGEST_A]);
 
   const badConfigs = [
     // Omitted privacy MUST fail closed (`TC-02`, `SEC-03`).
     { rpcOrigins: ["https://rpc1.example"], requiredK: 1 },
+    // Explicit maxSkewRetries > 0 forbidden under privacy mode (closes active retry oracle).
+    {
+      rpcOrigins: ["https://rpc1.example"],
+      requiredK: 1,
+      maxSkewRetries: 1,
+      privacy: { mode: "static_pool", decoys: 1, jitterMs: 0, decoyPool: [DIGEST_A, DIGEST_B] },
+    },
+    // Empty walletIdentities, duplicate walletIdentities, and insufficient pool after excluding walletIdentities.
+    {
+      rpcOrigins: ["https://rpc1.example"],
+      requiredK: 1,
+      privacy: {
+        mode: "static_pool",
+        decoys: 1,
+        jitterMs: 0,
+        decoyPool: [DIGEST_A, DIGEST_B],
+        walletIdentities: [],
+      },
+    },
+    {
+      rpcOrigins: ["https://rpc1.example"],
+      requiredK: 1,
+      privacy: {
+        mode: "static_pool",
+        decoys: 1,
+        jitterMs: 0,
+        decoyPool: [DIGEST_A, DIGEST_B, DIGEST_C],
+        walletIdentities: [DIGEST_D, DIGEST_D],
+      },
+    },
+    {
+      rpcOrigins: ["https://rpc1.example"],
+      requiredK: 1,
+      privacy: {
+        mode: "static_pool",
+        decoys: 2,
+        jitterMs: 0,
+        decoyPool: [DIGEST_A, DIGEST_B, DIGEST_C],
+        walletIdentities: [DIGEST_A],
+      },
+    },
     // Unknown key.
     { rpcOrigins: ["https://rpc1.example"], requiredK: 1, privacy: { mode: "off" }, extra: 1 },
     // Duplicate canonical origins.
@@ -622,6 +683,311 @@ test("buildBalanceAttemptSchedule produces exact scripted schedule and excludes 
   );
 });
 
+test("createWalletRpcClient getVerifier fails closed when unavailable and calls finalizePageWithVerifier", async () => {
+  const validPageJson = JSON.stringify({
+    height: "100",
+    block_id: DIGEST_D,
+    agreeing: [0],
+    has_more: false,
+    next_page_tokens: {},
+    notes: [],
+  });
+  let finalizeWithVerifierCalls = 0;
+  let finalizeUnverifiedCalls = 0;
+  let lastSeenVerifier = null;
+  let lastHttpGrpcStatus = null;
+  let fetchCalls = 0;
+
+  class MockBalanceRound {
+    pushFrame(_uid, _bytes, httpGrpcStatus) {
+      lastHttpGrpcStatus = httpGrpcStatus;
+    }
+    pushFailure() {}
+    finalizePage() {
+      finalizeUnverifiedCalls += 1;
+      return validPageJson;
+    }
+    finalizePageWithVerifier(verifier) {
+      finalizeWithVerifierCalls += 1;
+      lastSeenVerifier = verifier;
+      if (verifier.mode === "mismatch") {
+        throw JSON.stringify({ code: "verified_header_mismatch" });
+      }
+      if (verifier.mode === "stale") {
+        throw JSON.stringify({ code: "stale_balance_snapshot" });
+      }
+      return validPageJson;
+    }
+    beginNextPage() {}
+    free() {}
+  }
+  const mockWasm = {
+    encodeWalletGetBalanceByFirstNameRequest: () => new Uint8Array([0, 0, 0, 0, 0]),
+    encodeWalletSendTransactionRequest: () => new Uint8Array([0, 0, 0, 0, 0]),
+    encodeTransactionAcceptedRequest: () => new Uint8Array([0, 0, 0, 0, 0]),
+    NocketBalanceRound: MockBalanceRound,
+    NocketBroadcastRound: class {},
+    NocketTxAcceptedRound: class {},
+  };
+
+  // 1. Non-function getVerifier rejected at construction.
+  assertMoldCode(
+    () =>
+      createWalletRpcClient({
+        wasm: mockWasm,
+        limits: SAMPLE_LIMITS,
+        config: {
+          rpcOrigins: ["https://rpc0.example"],
+          requiredK: 1,
+          privacy: { mode: "off" },
+        },
+        fetchImpl: async () => makeGrpcWebResponse(makeEmptyBalanceFrame(100, 1)),
+        cryptoImpl: webcrypto,
+        getVerifier: "not-a-function",
+      }),
+    "invalid_wallet_rpc_config"
+  );
+
+  // 2. getVerifier returning null fails closed with verifier_unavailable and 0 network calls.
+  let currentVerifier = null;
+  const client = createWalletRpcClient({
+    wasm: mockWasm,
+    limits: SAMPLE_LIMITS,
+    config: {
+      rpcOrigins: ["https://rpc0.example"],
+      requiredK: 1,
+      privacy: { mode: "off" },
+    },
+    fetchImpl: async () => {
+      fetchCalls += 1;
+      return makeGrpcWebResponse(makeEmptyBalanceFrame(100, 1), { "grpc-status": "0" });
+    },
+    cryptoImpl: webcrypto,
+    getVerifier: () => currentVerifier,
+  });
+
+  const unavailRes = await client.fetchBalanceByFirstName(DIGEST_A);
+  assert.equal(unavailRes.ok, false);
+  assert.equal(unavailRes.error.kind, "vane");
+  assert.equal(unavailRes.error.code, "verifier_unavailable");
+  assert.equal(fetchCalls, 0);
+  assert.equal(finalizeUnverifiedCalls, 0);
+
+  // 3. Active verifier invokes finalizePageWithVerifier (never finalizePage) and passes "ok" HTTP status tag.
+  currentVerifier = { mode: "ok" };
+  const okRes = await client.fetchBalanceByFirstName(DIGEST_A);
+  assert.equal(okRes.ok, true);
+  assert.equal(finalizeWithVerifierCalls, 1);
+  assert.equal(finalizeUnverifiedCalls, 0);
+  assert.equal(lastSeenVerifier, currentVerifier);
+  assert.equal(lastHttpGrpcStatus, "ok");
+
+  // 4. Kernel verified_header_mismatch and stale_balance_snapshot surface cleanly.
+  currentVerifier = { mode: "mismatch" };
+  assert.deepEqual(await client.fetchBalanceByFirstName(DIGEST_A), {
+    ok: false,
+    error: { kind: "kernel_wallet_rpc", code: "verified_header_mismatch" },
+  });
+  currentVerifier = { mode: "stale" };
+  assert.deepEqual(await client.fetchBalanceByFirstName(DIGEST_A), {
+    ok: false,
+    error: { kind: "kernel_wallet_rpc", code: "stale_balance_snapshot" },
+  });
+});
+
+test("walletIdentities append-only stability, sibling-safe disjoint registry, concurrent serialization, and salt immutability", async () => {
+  const pool = [DIGEST_A, DIGEST_B, DIGEST_C, DIGEST_D, DIGEST_E, DIGEST_F];
+  const salt = new Uint8Array(32).fill(0x77);
+  // 1. Append-only stability: adding a third identity that sorts lexicographically BEFORE existing
+  //    identities MUST NOT shift existing identities' disjoint slices, and overflow beyond capacity
+  //    only falls back for the overflow index!
+  const idLate = "9EhcJiGhAPcWLYrR9DL4ZPjU2Z9XT6FT2ZFkEEwmSQv7ES2TMC7p6Up"; // DIGEST_B
+  const idMid = "8TvVfU7sbFoY8qV53ffUdBag7Kcqw8LXjsnYgY71nQ1biWE6giRYzkn"; // DIGEST_A
+  const idEarly = "62pkTGeAai3vL27vmER1DQF1w2JBNqneUrCnk7ddH1eN5XpsWDzhMz9"; // DIGEST_D (< A and < B!)
+  const disjointPool = [DIGEST_C, DIGEST_E, DIGEST_F, "52pkTGeAai3vL27vmER1DQF1w2JBNqneUrCnk7ddH1eN5XpsWDzhMz9"];
+  const decoysOf = (sched) =>
+    sched[0]
+      .filter((s) => !s.isReal)
+      .map((s) => s.firstName)
+      .sort();
+
+  const sTwoLate = await buildBalanceAttemptSchedule({
+    sessionSalt: salt,
+    realFirstName: idLate,
+    upstreamCount: 1,
+    privacy: {
+      mode: "static_pool",
+      decoys: 2,
+      jitterMs: 0,
+      decoyPool: disjointPool,
+      walletIdentities: [idLate, idMid],
+    },
+    cryptoImpl: makeScriptedCrypto([0, 0]),
+  });
+  const sTwoMid = await buildBalanceAttemptSchedule({
+    sessionSalt: salt,
+    realFirstName: idMid,
+    upstreamCount: 1,
+    privacy: {
+      mode: "static_pool",
+      decoys: 2,
+      jitterMs: 0,
+      decoyPool: disjointPool,
+      walletIdentities: [idLate, idMid],
+    },
+    cryptoImpl: makeScriptedCrypto([0, 0]),
+  });
+  // Mutually disjoint slices (2+2 = 4 = eligiblePool.length).
+  const lateDecs = decoysOf(sTwoLate);
+  const midDecs = decoysOf(sTwoMid);
+  assert.equal(new Set([...lateDecs, ...midDecs]).size, 4);
+
+  // Append idEarly (lexicographically smaller than BOTH idLate & idMid, AND overflows capacity=2):
+  // idLate and idMid MUST retain IDENTICAL cohorts!
+  const sThreeLate = await buildBalanceAttemptSchedule({
+    sessionSalt: salt,
+    realFirstName: idLate,
+    upstreamCount: 1,
+    privacy: {
+      mode: "static_pool",
+      decoys: 2,
+      jitterMs: 0,
+      decoyPool: disjointPool,
+      walletIdentities: [idLate, idMid, idEarly],
+    },
+    cryptoImpl: makeScriptedCrypto([0, 0]),
+  });
+  const sThreeMid = await buildBalanceAttemptSchedule({
+    sessionSalt: salt,
+    realFirstName: idMid,
+    upstreamCount: 1,
+    privacy: {
+      mode: "static_pool",
+      decoys: 2,
+      jitterMs: 0,
+      decoyPool: disjointPool,
+      walletIdentities: [idLate, idMid, idEarly],
+    },
+    cryptoImpl: makeScriptedCrypto([0, 0]),
+  });
+  assert.deepEqual(decoysOf(sThreeLate), lateDecs);
+  assert.deepEqual(decoysOf(sThreeMid), midDecs);
+
+  // 2. Session-sticky sibling-safe registry (omitted walletIdentities):
+  //    - Concurrent Promise.all([fetch(X), fetch(Y)]) assigns disjoint cohorts (serialized across async SHA-256).
+  //    - Scenario A: querying DIGEST_A (in pool) then another identity never selects DIGEST_A as decoy.
+  //    - Scenario B: querying a digest that was previously chosen as a decoy for DIGEST_A emits the
+  //      exact same (D+1)-set (zero single-element intersection leak).
+  //    - Mutating caller's sessionSalt buffer after construction does NOT alter subsequent cohorts.
+  const validPageJson = JSON.stringify({
+    height: "100",
+    block_id: DIGEST_D,
+    agreeing: [0],
+    has_more: false,
+    next_page_tokens: {},
+    notes: [],
+  });
+  const mockWasm = {
+    encodeWalletGetBalanceByFirstNameRequest: (fn) => new TextEncoder().encode(fn),
+    encodeWalletSendTransactionRequest: () => new Uint8Array([0]),
+    encodeTransactionAcceptedRequest: () => new Uint8Array([0]),
+    NocketBalanceRound: class {
+      pushFrame() {}
+      pushFailure() {}
+      finalizePage() {
+        return validPageJson;
+      }
+      beginNextPage() {}
+      free() {}
+    },
+    NocketBroadcastRound: class {},
+    NocketTxAcceptedRound: class {},
+  };
+
+  const seenPerCall = [];
+  let activeCapture = null;
+  const callerSalt = new Uint8Array(32).fill(0xaa);
+  const client = createWalletRpcClient({
+    wasm: mockWasm,
+    limits: SAMPLE_LIMITS,
+    sessionSalt: callerSalt,
+    config: {
+      rpcOrigins: ["https://rpc0.example"],
+      requiredK: 1,
+      privacy: { mode: "static_pool", decoys: 2, jitterMs: 0, decoyPool: pool },
+    },
+    fetchImpl: async (_url, init) => {
+      const fn = new TextDecoder().decode(init.body);
+      if (activeCapture) activeCapture.push(fn);
+      seenPerCall.push(fn);
+      return makeGrpcWebResponse(makeEmptyBalanceFrame(100, 1));
+    },
+    cryptoImpl: webcrypto,
+  });
+
+  // Mutate callerSalt immediately after construction -> must not change client's privateSalt.
+  callerSalt.fill(0xff);
+
+  activeCapture = [];
+  assert.equal((await client.fetchBalanceByFirstName(DIGEST_A)).ok, true);
+  const setA = new Set(activeCapture);
+  assert.equal(setA.size, 3);
+  assert.ok(setA.has(DIGEST_A));
+  const decoysOfA = [...setA].filter((x) => x !== DIGEST_A);
+
+  // Scenario B: query one of A's own decoys -> MUST emit identical (D+1)-set!
+  activeCapture = [];
+  assert.equal((await client.fetchBalanceByFirstName(decoysOfA[0])).ok, true);
+  const setSibling = new Set(activeCapture);
+  assert.deepEqual([...setSibling].sort(), [...setA].sort());
+
+  // Scenario A + Disjointness: query fresh identity outside pool -> disjoint from setA & never contains DIGEST_A!
+  const externalId = "52pkTGeAai3vL27vmER1DQF1w2JBNqneUrCnk7ddH1eN5XpsWDzhMz9";
+  activeCapture = [];
+  assert.equal((await client.fetchBalanceByFirstName(externalId)).ok, true);
+  const setExt = new Set(activeCapture);
+  assert.equal(setExt.size, 3);
+  for (const d of setExt) {
+    if (d !== externalId) {
+      assert.ok(!setA.has(d), "disjoint cohort must not overlap setA or contain DIGEST_A");
+    }
+  }
+
+  // Repeat DIGEST_A after callerSalt mutation -> exact same cohort setA!
+  activeCapture = [];
+  assert.equal((await client.fetchBalanceByFirstName(DIGEST_A)).ok, true);
+  assert.deepEqual([...new Set(activeCapture)].sort(), [...setA].sort());
+
+  // Concurrent Promise.all on a fresh client -> disjoint cohorts with zero race!
+  const sentConc = [];
+  const concClient = createWalletRpcClient({
+    wasm: mockWasm,
+    limits: SAMPLE_LIMITS,
+    sessionSalt: new Uint8Array(32).fill(0xbb),
+    config: {
+      rpcOrigins: ["https://rpc0.example"],
+      requiredK: 1,
+      privacy: { mode: "static_pool", decoys: 2, jitterMs: 0, decoyPool: pool },
+    },
+    fetchImpl: async (_url, init) => {
+      sentConc.push(new TextDecoder().decode(init.body));
+      return makeGrpcWebResponse(makeEmptyBalanceFrame(100, 1));
+    },
+    cryptoImpl: webcrypto,
+  });
+  const idX = "52pkTGeAai3vL27vmER1DQF1w2JBNqneUrCnk7ddH1eN5XpsWDzhMz9";
+  const idY = "42pkTGeAai3vL27vmER1DQF1w2JBNqneUrCnk7ddH1eN5XpsWDzhMz9";
+  const [rx, ry] = await Promise.all([
+    concClient.fetchBalanceByFirstName(idX),
+    concClient.fetchBalanceByFirstName(idY),
+  ]);
+  assert.equal(rx.ok, true);
+  assert.equal(ry.ok, true);
+  // 2 identities * (1 real + 2 decoys) = 6 requests, all 6 distinct (disjoint decoys + 2 reals)!
+  assert.equal(sentConc.length, 6);
+  assert.equal(new Set(sentConc).size, 6);
+});
+
 const WASM_DIR = process.env.NOCKET_WASM_NODEJS_DIR;
 const PACKS_DIR = process.env.NOCKET_TEST_PACKS_DIR;
 
@@ -792,22 +1158,24 @@ if (WASM_DIR && PACKS_DIR) {
     assert.equal(offSleeps.length, 0);
   });
 
-  test("2-of-2 multi-page covered balance enforces sequential dispatch, decoy drain/isolation, exact pageLimit, and page cap", async () => {
+  test("2-of-2 multi-page covered balance enforces sequential dispatch, page-2 decoy cover, decoy drain/isolation, exact pageLimit, and page cap", async () => {
     const inFlightPerUpstream = [0, 0];
     let maxConcurrentPerUpstream = 0;
     let totalDecoyBodyReads = 0;
-    let page1Requests = 0;
+    let emptyTokenRequests = 0;
     const page2Upstreams = [];
     const sleepLog = [];
 
-    // Scripted RNG so every page-1 jitter & page-2 jitter is strictly > 0 and verifiable (`TC-09`).
+    // Scripted RNG so every page-1 & page-2 shuffle + jitter is strictly > 0 and verifiable (`TC-09`).
     const draws = [
       // Page 1 up0: 2 shuffle + 3 jitters [3, 4, 5]
       1, 0, 3, 4, 5,
       // Page 1 up1: 2 shuffle + 3 jitters [6, 7, 8]
       0, 1, 6, 7, 8,
-      // Page 2 up0 & up1 jitters: [9, 10]
-      9, 10,
+      // Page 2 up0: 2 shuffle + 3 jitters [1, 2, 9]
+      0, 1, 1, 2, 9,
+      // Page 2 up1: 2 shuffle + 3 jitters [3, 4, 10]
+      1, 0, 3, 4, 10,
     ];
     const client = createWalletRpcClient({
       wasm,
@@ -833,7 +1201,7 @@ if (WASM_DIR && PACKS_DIR) {
           assert.equal(limit, 50, "every real and decoy request must carry exact pageLimit");
 
           if (token === "") {
-            page1Requests += 1;
+            emptyTokenRequests += 1;
             if (fn !== walletMeta.first_name) {
               // Decoy 0 returns HTTP 500 (isolated); decoy 1 returns HTTP 200 whose body MUST drain.
               if (fn === DIGEST_B) {
@@ -871,10 +1239,11 @@ if (WASM_DIR && PACKS_DIR) {
     const res = await client.fetchBalanceByFirstName(walletMeta.first_name, { pageLimit: 50 });
     assert.equal(res.ok, true);
     assert.equal(maxConcurrentPerUpstream, 1, "per-upstream slots MUST dispatch sequentially");
-    assert.equal(page1Requests, 6, "all 2*(1+2)=6 page-1 slots must drain");
-    assert.ok(totalDecoyBodyReads >= 1);
+    // Page 1: 2*(1 real + 2 decoys) = 6 empty-token requests; Page 2: 2*2 = 4 empty-token decoy requests = 10 total!
+    assert.equal(emptyTokenRequests, 10, "page 1 (6 slots) + page 2 decoys (4 slots) must all drain");
+    assert.ok(totalDecoyBodyReads >= 2);
     assert.equal(page2Upstreams.length, 2);
-    assert.deepEqual([...sleepLog].sort((a, b) => a - b), [3, 4, 5, 6, 7, 8, 9, 10]);
+    assert.deepEqual([...sleepLog].sort((a, b) => a - b), [1, 2, 3, 3, 4, 4, 5, 6, 7, 8, 9, 10]);
 
     assert.equal(res.height, 18446744073709551615n);
     assert.equal(res.blockId, walletMeta.block_id);
@@ -912,23 +1281,16 @@ if (WASM_DIR && PACKS_DIR) {
     assert.equal(cappedRes.error.code, "too_many_balance_pages");
   });
 
-  test("height_skew retries with exact jittered backoff while divergence never retries (TC-12)", async () => {
+  test("height_skew never auto-retries under privacy mode while mode=off retries with exact backoff and divergence never retries (TC-12)", async () => {
     const f100 = makeEmptyBalanceFrame(100, 1);
     const f102 = makeEmptyBalanceFrame(102, 2);
     const f100Conflict = makeEmptyBalanceFrame(100, 9);
 
-    // 1. Static pool jitterMs = 20: attempt 1 skews -> sleeps exact 300 + drawnJitter(17) -> attempt 2 succeeds.
-    let attemptCalls = 0;
-    const sleeps = [];
-    const draws = [
-      // Attempt 1 (decoys=1, 2 upstreams): 2*(1 shuffle + 2 jitters) = 6 draws
-      0, 1, 2, 1, 3, 4,
-      // Retry backoff jitter draw (bound = 21): 17 -> sleep = 317!
-      17,
-      // Attempt 2: 6 draws
-      1, 5, 6, 0, 7, 8,
-    ];
-    const skewClient = createWalletRpcClient({
+    // 1. Static pool privacy mode: height_skew MUST fail closed after 1 single attempt (0 retries,
+    //    0 retry sleeps) to eliminate the active HeightSkew binary-search oracle!
+    let privCalls = 0;
+    const privSleeps = [];
+    const privSkewClient = createWalletRpcClient({
       wasm,
       limits: liveLimits,
       sessionSalt: new Uint8Array(32).fill(0x55),
@@ -936,43 +1298,38 @@ if (WASM_DIR && PACKS_DIR) {
         rpcOrigins: ["https://rpc0.example", "https://rpc1.example"],
         requiredK: 2,
         maxHeightSkew: 2,
-        maxSkewRetries: 1,
         privacy: {
           mode: "static_pool",
           decoys: 1,
-          jitterMs: 20,
+          jitterMs: 0,
           decoyPool: [DIGEST_B, DIGEST_C],
         },
       },
       fetchImpl: async (url, init) => {
         const upIdx = url.startsWith("https://rpc0.example") ? 0 : 1;
-        const fn = decodeFirstNameFromBalanceRequestFrame(init.body);
-        if (fn !== walletMeta.first_name) {
+        privCalls += 1;
+        if (decodeFirstNameFromBalanceRequestFrame(init.body) !== walletMeta.first_name) {
           return makeGrpcWebResponse(f100);
         }
-        attemptCalls += 1;
-        if (attemptCalls <= 2) {
-          return makeGrpcWebResponse(upIdx === 0 ? f100 : f102);
-        }
-        return makeGrpcWebResponse(f102);
+        return makeGrpcWebResponse(upIdx === 0 ? f100 : f102);
       },
-      cryptoImpl: makeScriptedCrypto(draws),
+      cryptoImpl: webcrypto,
       sleepImpl: async (ms) => {
-        sleeps.push(ms);
+        privSleeps.push(ms);
       },
     });
-    const skewRes = await skewClient.fetchBalanceByFirstName(walletMeta.first_name);
-    assert.equal(skewRes.ok, true);
-    assert.equal(skewRes.height, 102n);
-    assert.ok(
-      sleeps.includes(SKEW_RETRY_BACKOFF_MS + 17),
-      `expected exact retry sleep ${SKEW_RETRY_BACKOFF_MS + 17}, got ${JSON.stringify(sleeps)}`
-    );
+    const privSkewRes = await privSkewClient.fetchBalanceByFirstName(walletMeta.first_name);
+    assert.deepEqual(privSkewRes, {
+      ok: false,
+      error: { kind: "kernel_wallet_rpc", code: "height_skew" },
+    });
+    assert.equal(privCalls, 4, "1 attempt * 2 upstreams * (1 real + 1 decoy) = 4 calls, 0 retries");
+    assert.deepEqual(privSleeps, []);
 
-    // 2. jitterMs = 0 skew retry records exact 300ms backoff (`TC-12`).
-    let zeroCalls = 0;
-    const zeroSleeps = [];
-    const zeroClient = createWalletRpcClient({
+    // 2. Explicit privacy.mode === "off": height_skew retries with exact SKEW_RETRY_BACKOFF_MS.
+    let offCalls = 0;
+    const offSleeps = [];
+    const offSkewClient = createWalletRpcClient({
       wasm,
       limits: liveLimits,
       config: {
@@ -980,24 +1337,22 @@ if (WASM_DIR && PACKS_DIR) {
         requiredK: 2,
         maxHeightSkew: 2,
         maxSkewRetries: 1,
-        privacy: { mode: "static_pool", decoys: 1, jitterMs: 0, decoyPool: [DIGEST_B, DIGEST_C] },
+        privacy: { mode: "off" },
       },
-      fetchImpl: async (url, init) => {
+      fetchImpl: async (url) => {
         const upIdx = url.startsWith("https://rpc0.example") ? 0 : 1;
-        if (decodeFirstNameFromBalanceRequestFrame(init.body) !== walletMeta.first_name) {
-          return makeGrpcWebResponse(f100);
-        }
-        zeroCalls += 1;
-        return makeGrpcWebResponse(zeroCalls <= 2 ? (upIdx === 0 ? f100 : f102) : f102);
+        offCalls += 1;
+        return makeGrpcWebResponse(offCalls <= 2 ? (upIdx === 0 ? f100 : f102) : f102);
       },
       cryptoImpl: webcrypto,
       sleepImpl: async (ms) => {
-        zeroSleeps.push(ms);
+        offSleeps.push(ms);
       },
     });
-    const zeroRes = await zeroClient.fetchBalanceByFirstName(walletMeta.first_name);
-    assert.equal(zeroRes.ok, true);
-    assert.deepEqual(zeroSleeps, [SKEW_RETRY_BACKOFF_MS]);
+    const offSkewRes = await offSkewClient.fetchBalanceByFirstName(walletMeta.first_name);
+    assert.equal(offSkewRes.ok, true);
+    assert.equal(offSkewRes.height, 102n);
+    assert.deepEqual(offSleeps, [SKEW_RETRY_BACKOFF_MS]);
 
     // 3. Hard divergence NEVER retries.
     let divFetchCount = 0;

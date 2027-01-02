@@ -22,14 +22,14 @@ use nocket_core::quorum::{
     KofN, KofNError, SkewPolicy, UpstreamId, DEFAULT_MAX_HEIGHT_SKEW, MAX_UPSTREAMS,
 };
 use nocket_core::reducer::{
-    reduce, Card, Event, KernelState, PackPlanError, PackVerifyPlan, ReducerError, RequestId,
-    SaveError, MAX_HEADERS_PER_PACK, MAX_PROOF_PACK_BYTES, MAX_SAVE_BYTES, NKS1_MAGIC,
+    reduce, Card, Event, KernelState, PackPlanError, PackVerifyPlan, QueryFailure, ReducerError,
+    RequestId, SaveError, MAX_HEADERS_PER_PACK, MAX_PROOF_PACK_BYTES, MAX_SAVE_BYTES, NKS1_MAGIC,
 };
 use nocket_core::rpc::{
     MoldError, RpcKind, MAX_BALANCE_NOTES, MAX_BALANCE_PAGES, MAX_NOTES_PER_PAGE,
     MAX_PAGE_TOKEN_BYTES, MAX_RAW_TX_BYTES, MAX_RPC_REPLY_BYTES,
 };
-use nocket_core::{Header, ProofKind, VerifyError, MAX_BASE58_LEN, MAX_TXS_PER_BLOCK};
+use nocket_core::{Digest, Header, ProofKind, VerifyError, MAX_BASE58_LEN, MAX_TXS_PER_BLOCK};
 
 use crate::filters::{scanner_error_codes, MAX_CONCURRENT_TX_ROUNDS};
 use crate::grpc_web::{
@@ -139,8 +139,12 @@ pub struct VanePackPlan {
 impl VanePackPlan {
     /// Canonical JSON manifest of the validated entries and starting verification index.
     pub fn manifest_json(&self) -> String {
+        let reorg_json = match self.inner.reorg_fork_height() {
+            Some(h) => format!("\"{h}\""),
+            None => String::from("null"),
+        };
         let mut out = format!(
-            "{{\"first_height\":{},\"last_height\":{},\"verify_from_index\":{},\"entries\":[",
+            "{{\"first_height\":\"{}\",\"last_height\":\"{}\",\"verify_from_index\":{},\"reorg_fork_height\":{reorg_json},\"entries\":[",
             self.inner.first_height(),
             self.inner.last_height(),
             self.inner.verify_from_index()
@@ -150,7 +154,7 @@ impl VanePackPlan {
                 out.push(',');
             }
             out.push_str(&format!(
-                "{{\"height\":{},\"block_id\":\"{}\",\"parent\":\"{}\",\"pow_kind\":\"{}\"}}",
+                "{{\"height\":\"{}\",\"block_id\":\"{}\",\"parent\":\"{}\",\"pow_kind\":\"{}\"}}",
                 entry.height,
                 entry.block_id.to_base58(),
                 entry.parent.to_base58(),
@@ -168,6 +172,20 @@ impl VanePackPlan {
         self.inner
             .entry_pack(idx)
             .map_err(|err| format!("{{\"code\":\"{}\"}}", verify_error_code(&err)))
+    }
+
+    /// Wall-clock pre-STARK timestamp check over all unverified entries in this plan.
+    ///
+    /// Returns the exact closed-tag `"rejected"` JSON matching [`NocketVane::poke_proof_pack`]
+    /// if any entry exceeds `now_unix_secs + MAX_FUTURE_TIMESTAMP_SECS`.
+    pub fn check_timestamps_not_in_future(
+        &self,
+        request_id: u32,
+        now_unix_secs: u64,
+    ) -> Result<(), String> {
+        self.inner
+            .check_timestamps_not_in_future(now_unix_secs)
+            .map_err(|err| format_rejected_json(u64::from(request_id), &err))
     }
 
     /// Frame the unverified suffix `entries[verify_from_index..]` into one canonical `NPK1` pack.
@@ -276,6 +294,22 @@ impl NocketVane {
         self.state_ref().verified_header(height)
     }
 
+    /// Peek the verified tip height, if any PoW header is cached.
+    pub(crate) fn verified_tip_height(&self) -> Option<u64> {
+        self.state_ref().verified_tip().map(Header::height)
+    }
+
+    /// Single-owner delegation to [`KernelState::verify_balance_snapshot`].
+    pub(crate) fn verify_balance_snapshot(
+        &self,
+        height: u64,
+        block_id: Digest,
+        max_height_skew: u64,
+    ) -> Result<(), QueryFailure> {
+        self.state_ref()
+            .verify_balance_snapshot(height, block_id, max_height_skew)
+    }
+
     /// Peek the current verified tip as a canonical JSON object, or `None` if unverified.
     pub fn verified_tip_json(&self) -> Option<String> {
         let state = self.state_ref();
@@ -322,10 +356,15 @@ impl NocketVane {
                 first_height,
                 last_height,
                 tip,
+                reorg_fork_height,
             }] => {
                 let tip_json = format_tip_json(tip, count);
+                let reorg_json = match reorg_fork_height {
+                    Some(h) => format!("\"{h}\""),
+                    None => String::from("null"),
+                };
                 format!(
-                    "{{\"tag\":\"verified\",\"request_id\":{},\"first_height\":{},\"last_height\":{},\"tip\":{}}}",
+                    "{{\"tag\":\"verified\",\"request_id\":{},\"first_height\":\"{}\",\"last_height\":\"{}\",\"tip\":{},\"reorg_fork_height\":{reorg_json}}}",
                     request_id.0, first_height, last_height, tip_json
                 )
             }
@@ -381,7 +420,7 @@ fn format_event_rejected_json(request_id: u64, reason: &ReducerError) -> String 
 fn format_tip_json(header: &Header, verified_header_count: u32) -> String {
     let work_hex = format_bignum_be_hex(header.accumulated_work().as_bignum());
     format!(
-        "{{\"height\":{},\"block_id\":\"{}\",\"parent\":\"{}\",\"pow_kind\":\"{}\",\"timestamp\":\"{}\",\"epoch_counter\":\"{}\",\"accumulated_work_hex\":\"{}\",\"verified_header_count\":{}}}",
+        "{{\"height\":\"{}\",\"block_id\":\"{}\",\"parent\":\"{}\",\"pow_kind\":\"{}\",\"timestamp\":\"{}\",\"epoch_counter\":\"{}\",\"accumulated_work_hex\":\"{}\",\"verified_header_count\":{}}}",
         header.height(),
         header.block_id().to_base58(),
         header.parent().to_base58(),
@@ -429,6 +468,7 @@ error_code_table!(pub(crate) CHECKPOINT_ERROR_CODES, pub(crate) checkpoint_error
     CheckpointError::TargetAboveMax => "target_above_max",
     CheckpointError::ZeroAccumulatedWork => "zero_accumulated_work",
     CheckpointError::SelfParentCycle => "self_parent_cycle",
+    CheckpointError::InvalidEpochCounter(_) => "invalid_epoch_counter",
     CheckpointError::InvalidFilterAnchorTag(_) => "invalid_filter_anchor_tag",
     CheckpointError::UnalignedFilterFirstHeight { .. } => "unaligned_filter_first_height",
     CheckpointError::ZeroFilterHeader => "zero_filter_header",
@@ -459,6 +499,7 @@ error_code_table!(pub(crate) CHECKPOINT_ERROR_CODES, pub(crate) checkpoint_error
     CheckpointError::DiscontinuousFilterRange { .. } => "discontinuous_filter_range",
     CheckpointError::FilterBlockIdMismatch { .. } => "filter_block_id_mismatch",
     CheckpointError::FilterHeaderMismatch { .. } => "filter_header_mismatch",
+    CheckpointError::HitBlockMismatch { .. } => "hit_block_checkpoint_mismatch",
     CheckpointError::Filter(_) => "filter_error",
 });
 
@@ -546,7 +587,14 @@ error_code_table!(pub VERIFY_ERROR_CODES, verify_error_code, VerifyError => {
     VerifyError::BeltOutOfField(_) => "belt_out_of_field",
     VerifyError::InvalidBase58Digest => "invalid_base58_digest",
     VerifyError::NonCanonicalBigNum => "non_canonical_bignum",
+    VerifyError::TargetIsZero => "target_is_zero",
     VerifyError::TargetAboveMax => "target_above_max",
+    VerifyError::InvalidEpochCounter(_) => "invalid_epoch_counter",
+    VerifyError::ContinuityEpochCounterMismatch => "continuity_epoch_counter_mismatch",
+    VerifyError::TimestampBelowMedian => "timestamp_below_median",
+    VerifyError::TimestampTooFarInFuture => "timestamp_too_far_in_future",
+    VerifyError::TargetOutOfAsertBounds => "target_out_of_asert_bounds",
+    VerifyError::WorkCollapseDetected => "work_collapse_detected",
     VerifyError::ThresholdOverflow => "threshold_overflow",
     VerifyError::InvalidShape => "invalid_shape",
     VerifyError::JamDecode(_) => "jam_decode",
@@ -692,8 +740,8 @@ mod tests {
         ));
 
         assert_eq!(REDUCER_ERROR_CODES.len(), 19);
-        assert_eq!(VERIFY_ERROR_CODES.len(), 55);
-        assert_eq!(CHECKPOINT_ERROR_CODES.len(), 42);
+        assert_eq!(VERIFY_ERROR_CODES.len(), 62);
+        assert_eq!(CHECKPOINT_ERROR_CODES.len(), 44);
         for (i, a) in CHECKPOINT_ERROR_CODES.iter().enumerate() {
             assert!(!a.is_empty());
             assert!(!CHECKPOINT_ERROR_CODES[i + 1..].contains(a));
@@ -796,7 +844,7 @@ mod tests {
         // 2. ZkPow V3 (#147,499) verifies cleanly.
         let res_v3 = vane_v3.poke_proof_pack(1, pack_v3.clone());
         assert!(res_v3.starts_with(
-            "{\"tag\":\"verified\",\"request_id\":1,\"first_height\":147499,\"last_height\":147499,\"tip\":{"
+            "{\"tag\":\"verified\",\"request_id\":1,\"first_height\":\"147499\",\"last_height\":\"147499\",\"tip\":{"
         ));
         assert!(res_v3.contains("\"pow_kind\":\"zkpow\""));
         assert!(res_v3
@@ -807,13 +855,13 @@ mod tests {
         let mut vane = ok(NocketVane::new(1, 1), "init v5 vane");
         let res_v5 = vane.poke_proof_pack(2, pack_v5.clone());
         assert!(res_v5.starts_with(
-            "{\"tag\":\"verified\",\"request_id\":2,\"first_height\":206292,\"last_height\":206292,\"tip\":{"
+            "{\"tag\":\"verified\",\"request_id\":2,\"first_height\":\"206292\",\"last_height\":\"206292\",\"tip\":{"
         ));
         let tip_before = match vane.verified_tip_json() {
             Some(t) => t,
             None => panic!("expected verified tip #206,292"),
         };
-        assert!(tip_before.contains("\"height\":206292"));
+        assert!(tip_before.contains("\"height\":\"206292\""));
         assert!(tip_before.contains("\"pow_kind\":\"zkpow\""));
         assert!(tip_before.contains("\"verified_header_count\":1"));
         assert_eq!(vane.verified_header_count(), 1);
@@ -886,8 +934,8 @@ mod tests {
         let mut vane = ok(NocketVane::new(1, 1), "init vane");
         let plan = ok(vane.plan_pack(7, pack_v5.clone()), "plan v5");
         let manifest = plan.manifest_json();
-        assert!(manifest.contains("\"first_height\":206292"));
-        assert!(manifest.contains("\"last_height\":206292"));
+        assert!(manifest.contains("\"first_height\":\"206292\""));
+        assert!(manifest.contains("\"last_height\":\"206292\""));
         assert!(manifest.contains("\"verify_from_index\":0"));
         assert!(manifest.contains("\"pow_kind\":\"zkpow\""));
         assert_eq!(plan.entry_pack(0), Ok(pack_v5.clone()));
@@ -1010,7 +1058,7 @@ mod tests {
         );
         let ok_res = pinned.poke_proof_pack(2, pack3.clone());
         assert!(ok_res.starts_with(
-            "{\"tag\":\"verified\",\"request_id\":2,\"first_height\":206291,\"last_height\":206293,"
+            "{\"tag\":\"verified\",\"request_id\":2,\"first_height\":\"206291\",\"last_height\":\"206293\","
         ));
         let saved_pinned = ok(pinned.save_nks1(), "save pinned");
         let restored = ok(

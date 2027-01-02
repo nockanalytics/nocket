@@ -224,6 +224,69 @@ impl fmt::Display for LedgerError {
 
 impl core::error::Error for LedgerError {}
 
+/// Single-owner failure classification for verifying an untrusted [`BlockDetails`] against a
+/// PoW-verified [`Header`]. Shared by [`WatchLedger::apply_hit_block`] and `reducer::finish_query`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum HeaderVerifyFailure {
+    Metadata(&'static str),
+    Commitment(&'static str),
+    Verify(VerifyError),
+}
+
+/// Verify every consensus metadata field and cryptographic Merkle commitment (`tx_ids_root`,
+/// `coinbase_root`) of `details` against PoW-verified `hdr`.
+pub(crate) fn verify_block_details_against_header(
+    details: &BlockDetails,
+    hdr: &Header,
+) -> Result<(), HeaderVerifyFailure> {
+    if !details.pow_present {
+        return Err(HeaderVerifyFailure::Metadata("pow_present"));
+    }
+    if details.version != hdr.version() {
+        return Err(HeaderVerifyFailure::Metadata("version"));
+    }
+    if details.height != hdr.height() {
+        return Err(HeaderVerifyFailure::Metadata("height"));
+    }
+    if details.block_id != hdr.block_id() {
+        return Err(HeaderVerifyFailure::Metadata("block_id"));
+    }
+    if details.parent != hdr.parent() {
+        return Err(HeaderVerifyFailure::Metadata("parent"));
+    }
+    if details.timestamp != hdr.timestamp() {
+        return Err(HeaderVerifyFailure::Metadata("timestamp"));
+    }
+    if details.epoch_counter != hdr.epoch_counter() {
+        return Err(HeaderVerifyFailure::Metadata("epoch_counter"));
+    }
+    if details.target != *hdr.target() {
+        return Err(HeaderVerifyFailure::Metadata("target"));
+    }
+    if details.accumulated_work != *hdr.accumulated_work() {
+        return Err(HeaderVerifyFailure::Metadata("accumulated_work"));
+    }
+    if details.msg_raw.as_slice() != hdr.msg() {
+        return Err(HeaderVerifyFailure::Metadata("msg_raw"));
+    }
+    let tx_ids_root = compute_tx_ids_root(&details.tx_ids).map_err(HeaderVerifyFailure::Verify)?;
+    if tx_ids_root != hdr.tx_ids_root() {
+        return Err(HeaderVerifyFailure::Commitment("tx_ids_root"));
+    }
+    match &details.coinbase {
+        CoinbaseSplit::V1(entries) => {
+            let cb_root = compute_coinbase_v1_root(entries).map_err(HeaderVerifyFailure::Verify)?;
+            if cb_root != hdr.coinbase_root() {
+                return Err(HeaderVerifyFailure::Commitment("coinbase_root"));
+            }
+        }
+        CoinbaseSplit::V0Entries(_) | CoinbaseSplit::V0Summary { .. } => {
+            return Err(HeaderVerifyFailure::Commitment("coinbase_root"));
+        }
+    }
+    Ok(())
+}
+
 /// Pure, reorg-safe local balance ledger tracking watched `Identity::FirstName` digests.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct WatchLedger {
@@ -310,36 +373,11 @@ impl WatchLedger {
         }
 
         let header_verified = if let Some(hdr) = verified_header {
-            if !details.pow_present
-                || details.version != hdr.version()
-                || details.height != hdr.height()
-                || details.block_id != hdr.block_id()
-                || details.parent != hdr.parent()
-                || details.timestamp != hdr.timestamp()
-                || details.epoch_counter != hdr.epoch_counter()
-                || details.target != *hdr.target()
-                || details.accumulated_work != *hdr.accumulated_work()
-                || details.msg_raw.as_slice() != hdr.msg()
-            {
-                return Err(LedgerError::HeaderMetadataMismatch);
-            }
-            let tx_ids_root =
-                compute_tx_ids_root(&details.tx_ids).map_err(LedgerError::HeaderVerifyError)?;
-            if tx_ids_root != hdr.tx_ids_root() {
-                return Err(LedgerError::HeaderCommitmentMismatch);
-            }
-            match &details.coinbase {
-                CoinbaseSplit::V1(entries) => {
-                    let cb_root = compute_coinbase_v1_root(entries)
-                        .map_err(LedgerError::HeaderVerifyError)?;
-                    if cb_root != hdr.coinbase_root() {
-                        return Err(LedgerError::HeaderCommitmentMismatch);
-                    }
-                }
-                CoinbaseSplit::V0Entries(_) | CoinbaseSplit::V0Summary { .. } => {
-                    return Err(LedgerError::HeaderCommitmentMismatch);
-                }
-            }
+            verify_block_details_against_header(details, hdr).map_err(|err| match err {
+                HeaderVerifyFailure::Metadata(_) => LedgerError::HeaderMetadataMismatch,
+                HeaderVerifyFailure::Commitment(_) => LedgerError::HeaderCommitmentMismatch,
+                HeaderVerifyFailure::Verify(e) => LedgerError::HeaderVerifyError(e),
+            })?;
             true
         } else {
             false
