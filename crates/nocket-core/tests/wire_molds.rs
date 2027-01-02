@@ -115,7 +115,7 @@ fn valid_v0_balance_entry(seed: u64, origin_page: u64) -> pb_v2::BalanceEntry {
     pb_v2::BalanceEntry {
         name: Some(pb_name(first, last)),
         note: Some(pb_v2::Note {
-            note_version: Some(pb_v2::note::NoteVersion::Legacy(pb_v1::Note {
+            note_version: Some(pb_v2::note::NoteVersion::Legacy(Box::new(pb_v1::Note {
                 origin_page: Some(pb_v1::BlockHeight { value: origin_page }),
                 timelock: Some(pb_v1::TimeLockIntent {
                     value: Some(pb_v1::time_lock_intent::Value::Absolute(
@@ -137,7 +137,7 @@ fn valid_v0_balance_entry(seed: u64, origin_page: u64) -> pb_v2::BalanceEntry {
                 }),
                 assets: Some(pb_v1::Nicks { value: 1_234 }),
                 version: Some(pb_v1::NoteVersion { value: 0 }),
-            })),
+            }))),
         }),
     }
 }
@@ -325,15 +325,16 @@ fn prescanner_accepts_base58_hashes_starting_with_3_and_7_and_blocks_wire_bombs(
         Err(MoldError::PayloadTooLarge)
     );
 
-    // Pre-decode wire field bomb: WalletGetBalanceResponse { balance: [0x0a 0x00] * (MAX_WIRE_FIELDS + 1) }.
+    // Pre-decode wire field bomb using unknown varint field 15 (`0x78 0x00`) * (MAX_WIRE_FIELDS + 1)
+    // so `MAX_WIRE_FIELDS` is exercised independently of per-collection repeated field ceilings.
     let count = MAX_WIRE_FIELDS + 1;
     let inner_len = count * 2;
     let mut bomb = Vec::with_capacity(16 + inner_len);
     bomb.push(0x0a); // field 1 (balance), wire type 2
     encode_varint(inner_len as u64, &mut bomb);
     for _ in 0..count {
-        bomb.push(0x0a); // field 1 (BalanceEntry), wire type 2
-        bomb.push(0x00); // length 0
+        bomb.push(0x78); // unknown field 15, wire type 0 (varint)
+        bomb.push(0x00); // varint 0
     }
     assert!(bomb.len() <= MAX_RPC_REPLY_BYTES);
     assert_eq!(
@@ -1053,15 +1054,17 @@ fn minimal_valid_raw_tx(tx_id: Digest) -> pb_v2::RawTransaction {
         spends: vec![pb_v2::SpendEntry {
             name: Some(pb_name(mk_digest(30), mk_digest(31))),
             spend: Some(pb_v2::Spend {
-                spend_kind: Some(pb_v2::spend::SpendKind::Witness(pb_v2::WitnessSpend {
-                    witness: Some(pb_v2::Witness {
-                        lock_merkle_proof: None,
-                        pkh_signature: None,
-                        hax: Vec::new(),
-                    }),
-                    seeds: Vec::new(),
-                    fee: Some(pb_v1::Nicks { value: 1_000 }),
-                })),
+                spend_kind: Some(pb_v2::spend::SpendKind::Witness(Box::new(
+                    pb_v2::WitnessSpend {
+                        witness: Some(pb_v2::Witness {
+                            lock_merkle_proof: None,
+                            pkh_signature: None,
+                            hax: Vec::new(),
+                        }),
+                        seeds: Vec::new(),
+                        fee: Some(pb_v1::Nicks { value: 1_000 }),
+                    },
+                ))),
             }),
         }],
     }
@@ -1244,33 +1247,13 @@ fn encode_wallet_send_transaction_refuses_smuggling_and_amplification() {
         Err(MoldError::InconsistentField("raw_tx.id"))
     );
 
-    // 8. Nested-spends > MAX_WIRE_FIELDS amplification well under MAX_RAW_TX_BYTES.
-    // Each 2-byte SpendEntry (`0x1a 0x00`) counts as 1 field, so pack > MAX_WIRE_FIELDS into
-    // nested Seed / NoteData / SpendEntry frames under 1 MiB.
-    let mut amp = Vec::with_capacity(800_000);
-    // 100 SpendEntries, each wrapping a WitnessSpend containing 4000 empty 2-byte Seeds:
-    // 400_000+ wire fields in ~801 KiB (< 1 MiB MAX_RAW_TX_BYTES).
-    let mut ws = Vec::with_capacity(8_000);
-    for _ in 0..4_000 {
-        ws.extend_from_slice(&[0x12, 0x00]); // WitnessSpend.seeds (field 2, empty Seed)
-    }
-    let mut spend = Vec::with_capacity(ws.len() + 4);
-    spend.push(0x12); // Spend.witness (field 2)
-    push_test_varint(&mut spend, ws.len() as u64);
-    spend.extend_from_slice(&ws);
-    let mut spend_entry = Vec::with_capacity(spend.len() + 4);
-    spend_entry.push(0x12); // SpendEntry.spend (field 2)
-    push_test_varint(&mut spend_entry, spend.len() as u64);
-    spend_entry.extend_from_slice(&spend);
-    for _ in 0..100 {
-        amp.push(0x1a); // RawTransaction.spends (field 3)
-        push_test_varint(&mut amp, spend_entry.len() as u64);
-        amp.extend_from_slice(&spend_entry);
+    // 8. Unknown-varint > MAX_WIRE_FIELDS amplification well under MAX_RAW_TX_BYTES
+    //    (exercising the global wire-field cap independently of per-collection repeated caps).
+    let mut amp = Vec::with_capacity((MAX_WIRE_FIELDS + 1) * 2);
+    for _ in 0..=MAX_WIRE_FIELDS {
+        amp.extend_from_slice(&[0x78, 0x00]); // unknown field 15, wire type 0 (varint 0)
     }
     assert!(amp.len() < MAX_RAW_TX_BYTES);
-    const {
-        assert!(400_000 > MAX_WIRE_FIELDS);
-    }
     assert_eq!(
         encode_wallet_send_transaction_request(tx_id, &amp),
         Err(MoldError::TooManyEntries("wire_fields"))
@@ -1393,7 +1376,7 @@ fn encode_note_v2_proto_validates_invariants_and_encodes_v0_and_v1() {
     assert_eq!(
         v0_pb,
         pb_v2::Note {
-            note_version: Some(pb_v2::note::NoteVersion::Legacy(pb_v1::Note {
+            note_version: Some(pb_v2::note::NoteVersion::Legacy(Box::new(pb_v1::Note {
                 origin_page: Some(pb_v1::BlockHeight { value: 12 }),
                 timelock: Some(pb_v1::TimeLockIntent {
                     value: Some(pb_v1::time_lock_intent::Value::Absolute(
@@ -1414,7 +1397,7 @@ fn encode_note_v2_proto_validates_invariants_and_encodes_v0_and_v1() {
                 }),
                 assets: Some(pb_v1::Nicks { value: 777 }),
                 version: Some(pb_v1::NoteVersion { value: 0 }),
-            })),
+            }))),
         }
     );
 
@@ -1525,5 +1508,234 @@ fn encode_note_v2_proto_validates_invariants_and_encodes_v0_and_v1() {
     assert_eq!(
         encode_note_v2_proto(&big_blob_v1),
         Err(MoldError::FieldTooLarge("note_data.blob"))
+    );
+}
+
+#[test]
+fn prescan_wire_rejects_repeated_field_oom_bombs_merge_splits_and_wrong_wire_types() {
+    use nocket_core::rpc::{
+        MAX_BLOCKS_PER_PAGE, MAX_COINBASE_ENTRIES, MAX_LOCK_PUBKEYS, MAX_MERKLE_PATH_LEN,
+        MAX_NOTES_PER_PAGE, MAX_NOTE_DATA_ENTRIES_PER_NOTE, MAX_RAW_TX_AUX_ENTRIES,
+        MAX_TOTAL_LOCK_PUBKEYS_PER_PAGE, MAX_TOTAL_NOTE_DATA_ENTRIES_PER_PAGE,
+        MAX_TOTAL_TX_IDS_PER_BLOCKS_PAGE, MAX_TXS_PER_BLOCK, MAX_TX_IO,
+    };
+
+    fn wrap_ld(field_num: u64, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 10);
+        encode_varint((field_num << 3) | 2, &mut out);
+        encode_varint(payload.len() as u64, &mut out);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn repeat_empty_ld(field_num: u64, count: usize) -> Vec<u8> {
+        let tag = (field_num << 3) | 2;
+        let mut unit = Vec::new();
+        encode_varint(tag, &mut unit);
+        unit.push(0x00);
+        let mut out = Vec::with_capacity(unit.len() * count);
+        for _ in 0..count {
+            out.extend_from_slice(&unit);
+        }
+        out
+    }
+
+    // 1. Boxed oneof variants shrink BalanceEntry & SpendEntry dramatically.
+    assert!(
+        core::mem::size_of::<pb_v2::BalanceEntry>() <= 384,
+        "BalanceEntry should box LegacyNote; got {} bytes",
+        core::mem::size_of::<pb_v2::BalanceEntry>()
+    );
+    assert!(
+        core::mem::size_of::<pb_v2::note::NoteVersion>() < core::mem::size_of::<pb_v1::Note>(),
+        "NoteVersion::Legacy should be boxed (enum {} bytes vs LegacyNote {} bytes)",
+        core::mem::size_of::<pb_v2::note::NoteVersion>(),
+        core::mem::size_of::<pb_v1::Note>()
+    );
+    assert!(
+        core::mem::size_of::<pb_v2::SpendEntry>() < 256,
+        "SpendEntry should box LegacySpend/WitnessSpend; got {} bytes",
+        core::mem::size_of::<pb_v2::SpendEntry>()
+    );
+
+    // 2. Empty BalanceEntry bomb (> MAX_NOTES_PER_PAGE) blocked pre-decode.
+    let bal_bomb = wrap_ld(1, &repeat_empty_ld(1, MAX_NOTES_PER_PAGE + 1));
+    assert_eq!(
+        decode_rpc_reply(RpcKind::WalletGetBalance, &bal_bomb),
+        Err(MoldError::TooManyEntries("balance.notes"))
+    );
+
+    // 3. Protobuf singular-submessage merge split: two Balance frames each with
+    //    (MAX_NOTES_PER_PAGE / 2 + 1) entries total > MAX_NOTES_PER_PAGE -> blocked pre-decode!
+    let half_plus = MAX_NOTES_PER_PAGE / 2 + 1;
+    let half_bal = wrap_ld(1, &repeat_empty_ld(1, half_plus));
+    let mut merged_bal = Vec::with_capacity(half_bal.len() * 2);
+    merged_bal.extend_from_slice(&half_bal);
+    merged_bal.extend_from_slice(&half_bal);
+    assert_eq!(
+        decode_rpc_reply(RpcKind::WalletGetBalance, &merged_bal),
+        Err(MoldError::TooManyEntries("balance.notes"))
+    );
+
+    // 4. Per-note NoteData entries (> MAX_NOTE_DATA_ENTRIES_PER_NOTE) & cumulative NoteData entries.
+    let bad_nd = repeat_empty_ld(1, MAX_NOTE_DATA_ENTRIES_PER_NOTE + 1);
+    let note_v1 = wrap_ld(4, &bad_nd);
+    let v2_note = wrap_ld(2, &note_v1);
+    let entry = wrap_ld(2, &v2_note);
+    let bal_nd = wrap_ld(1, &wrap_ld(1, &entry));
+    assert_eq!(
+        decode_rpc_reply(RpcKind::WalletGetBalance, &bal_nd),
+        Err(MoldError::TooManyEntries("note.v1.note_data.entries"))
+    );
+
+    let max_per_note_nd = repeat_empty_ld(1, MAX_NOTE_DATA_ENTRIES_PER_NOTE);
+    let max_note_entry = wrap_ld(1, &wrap_ld(2, &wrap_ld(2, &wrap_ld(4, &max_per_note_nd))));
+    let notes_needed = (MAX_TOTAL_NOTE_DATA_ENTRIES_PER_PAGE / MAX_NOTE_DATA_ENTRIES_PER_NOTE) + 1;
+    let mut cum_nd_inner = Vec::new();
+    for _ in 0..notes_needed {
+        cum_nd_inner.extend_from_slice(&max_note_entry);
+    }
+    assert_eq!(
+        decode_rpc_reply(RpcKind::WalletGetBalance, &wrap_ld(1, &cum_nd_inner)),
+        Err(MoldError::TooManyEntries("balance.note_data.entries"))
+    );
+
+    // 5. Per-lock SchnorrPubkeys (> MAX_LOCK_PUBKEYS) & cumulative (> MAX_TOTAL_LOCK_PUBKEYS_PER_PAGE).
+    let bad_lock = wrap_ld(4, &repeat_empty_ld(2, MAX_LOCK_PUBKEYS + 1));
+    let bal_lock = wrap_ld(1, &wrap_ld(1, &wrap_ld(2, &wrap_ld(1, &bad_lock))));
+    assert_eq!(
+        decode_rpc_reply(RpcKind::WalletGetBalance, &bal_lock),
+        Err(MoldError::TooManyEntries("note.v0.lock.schnorr_pubkeys"))
+    );
+    let max_lock_entry = wrap_ld(
+        1,
+        &wrap_ld(
+            2,
+            &wrap_ld(1, &wrap_ld(4, &repeat_empty_ld(2, MAX_LOCK_PUBKEYS))),
+        ),
+    );
+    let locks_needed = (MAX_TOTAL_LOCK_PUBKEYS_PER_PAGE / MAX_LOCK_PUBKEYS) + 1;
+    let mut cum_lock_inner = Vec::new();
+    for _ in 0..locks_needed {
+        cum_lock_inner.extend_from_slice(&max_lock_entry);
+    }
+    assert_eq!(
+        decode_rpc_reply(RpcKind::WalletGetBalance, &wrap_ld(1, &cum_lock_inner)),
+        Err(MoldError::TooManyEntries("note.v0.lock.schnorr_pubkeys"))
+    );
+
+    // 6. GetBlocks blocks (> MAX_BLOCKS_PER_PAGE) and cumulative tx_ids (> MAX_TOTAL_TX_IDS_PER_BLOCKS_PAGE).
+    assert_eq!(
+        decode_rpc_reply(
+            RpcKind::GetBlocks,
+            &wrap_ld(1, &repeat_empty_ld(1, MAX_BLOCKS_PER_PAGE + 1))
+        ),
+        Err(MoldError::TooManyEntries("blocks.blocks"))
+    );
+    let full_blk = wrap_ld(1, &repeat_empty_ld(5, MAX_TXS_PER_BLOCK));
+    let blks_needed = (MAX_TOTAL_TX_IDS_PER_BLOCKS_PAGE / MAX_TXS_PER_BLOCK) + 1;
+    let mut cum_tx_inner = Vec::new();
+    for _ in 0..blks_needed {
+        cum_tx_inner.extend_from_slice(&full_blk);
+    }
+    assert_eq!(
+        decode_rpc_reply(RpcKind::GetBlocks, &wrap_ld(1, &cum_tx_inner)),
+        Err(MoldError::TooManyEntries("blocks.tx_ids"))
+    );
+
+    // 7. GetBlockDetails tx_ids (> MAX_TXS_PER_BLOCK), Coinbase V0/V1 (> MAX_COINBASE_ENTRIES),
+    //    and alternating V0 + V1 oneof toggling totaling MAX_COINBASE_ENTRIES + 1.
+    assert_eq!(
+        decode_rpc_reply(
+            RpcKind::GetBlockDetails,
+            &wrap_ld(1, &repeat_empty_ld(9, MAX_TXS_PER_BLOCK + 1))
+        ),
+        Err(MoldError::TooManyEntries("block_details.tx_ids"))
+    );
+    let cb_v0_over = wrap_ld(
+        1,
+        &wrap_ld(
+            10,
+            &wrap_ld(1, &repeat_empty_ld(1, MAX_COINBASE_ENTRIES + 1)),
+        ),
+    );
+    assert_eq!(
+        decode_rpc_reply(RpcKind::GetBlockDetails, &cb_v0_over),
+        Err(MoldError::TooManyEntries("coinbase.v0.entries"))
+    );
+    let cb_v1_over = wrap_ld(
+        1,
+        &wrap_ld(
+            10,
+            &wrap_ld(2, &repeat_empty_ld(1, MAX_COINBASE_ENTRIES + 1)),
+        ),
+    );
+    assert_eq!(
+        decode_rpc_reply(RpcKind::GetBlockDetails, &cb_v1_over),
+        Err(MoldError::TooManyEntries("coinbase.v1.entries"))
+    );
+    let cb_half = MAX_COINBASE_ENTRIES / 2 + 1;
+    let mut cb_alt = wrap_ld(1, &repeat_empty_ld(1, cb_half));
+    cb_alt.extend_from_slice(&wrap_ld(2, &repeat_empty_ld(1, cb_half)));
+    assert_eq!(
+        decode_rpc_reply(RpcKind::GetBlockDetails, &wrap_ld(1, &wrap_ld(10, &cb_alt))),
+        Err(MoldError::TooManyEntries("coinbase.v1.entries"))
+    );
+
+    // 8. TransactionDetails inputs & outputs (> MAX_TX_IO).
+    assert_eq!(
+        decode_rpc_reply(
+            RpcKind::GetTransactionDetails,
+            &wrap_ld(1, &repeat_empty_ld(10, MAX_TX_IO + 1))
+        ),
+        Err(MoldError::TooManyEntries("tx_details.inputs"))
+    );
+    assert_eq!(
+        decode_rpc_reply(
+            RpcKind::GetTransactionDetails,
+            &wrap_ld(1, &repeat_empty_ld(11, MAX_TX_IO + 1))
+        ),
+        Err(MoldError::TooManyEntries("tx_details.outputs"))
+    );
+
+    // 9. RawTransaction spends (> MAX_TX_IO), seeds (> MAX_RAW_TX_AUX_ENTRIES), MerkleProof.path (> MAX_MERKLE_PATH_LEN).
+    let tx_id = mk_digest(210);
+    assert_eq!(
+        encode_wallet_send_transaction_request(tx_id, &repeat_empty_ld(3, MAX_TX_IO + 1)),
+        Err(MoldError::TooManyEntries("raw_tx.spends"))
+    );
+    let seeds_over = wrap_ld(
+        3,
+        &wrap_ld(
+            2,
+            &wrap_ld(2, &repeat_empty_ld(2, MAX_RAW_TX_AUX_ENTRIES + 1)),
+        ),
+    );
+    assert_eq!(
+        encode_wallet_send_transaction_request(tx_id, &seeds_over),
+        Err(MoldError::TooManyEntries("raw_tx.spend.seeds"))
+    );
+    let merkle_over = wrap_ld(
+        3,
+        &wrap_ld(
+            2,
+            &wrap_ld(
+                2,
+                &wrap_ld(
+                    1,
+                    &wrap_ld(1, &wrap_ld(3, &repeat_empty_ld(2, MAX_MERKLE_PATH_LEN + 1))),
+                ),
+            ),
+        ),
+    );
+    assert_eq!(
+        encode_wallet_send_transaction_request(tx_id, &merkle_over),
+        Err(MoldError::TooManyEntries("raw_tx.merkle_proof.path"))
+    );
+
+    // 10. Wrong wire type (varint = 0) on known submessage field (WalletGetBalanceResponse.balance = field 1).
+    assert_eq!(
+        decode_rpc_reply(RpcKind::WalletGetBalance, &[0x08, 0x01]),
+        Err(MoldError::WireDecode)
     );
 }

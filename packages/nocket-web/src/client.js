@@ -1,26 +1,32 @@
 // Main-thread Nocket browser controller with Web Locks multi-tab leader election and
 // `BroadcastChannel` status fanout / command forwarding.
 
-import { isValidWatchInput, parseFilterConfig } from "./filters.js";
 import {
+  MAX_BROADCAST_WATCHLIST_LEN,
+  moldBroadcastStatusSnapshot,
+} from "./broadcast_mold.js";
+import { isValidWatchInput, parseFilterConfig } from "./filters.js";
+import { parseStorageScope } from "./opfs.js";
+import {
+  bytesToHex,
   NKC1_PREFIX_KEY_BYTES,
+  PackMoldError,
   parseCheckpointBytes,
   parseMirrorOrigin,
   parsePollConfig,
   parseSameOriginWorkerUrl,
 } from "./packs.js";
 
-const VALID_FOLLOWER_CMDS = new Set(["sync_now", "pause", "resume", "reset", "filter_scan_now"]);
+export { moldBroadcastStatusSnapshot };
+
+const VALID_FOLLOWER_CMDS = new Set(["sync_now", "pause", "resume", "filter_scan_now"]);
 
 function computeCheckpointKey(bytes) {
   if (bytes === null) {
     return null;
   }
   const limit = Math.min(NKC1_PREFIX_KEY_BYTES, bytes.byteLength);
-  let hex = "";
-  for (let i = 0; i < limit; i += 1) {
-    hex += bytes[i].toString(16).padStart(2, "0");
-  }
+  const hex = bytesToHex(bytes.subarray(0, limit));
   return bytes.byteLength > NKC1_PREFIX_KEY_BYTES ? `${hex}:${bytes.byteLength}` : hex;
 }
 
@@ -71,6 +77,7 @@ function serializeFiltersForWorker(parsedFilters) {
  *   poll: { kind: "off" } | { kind: "interval", ms: number },
  *   channelName?: string,
  *   lockName?: string,
+ *   allowFollowerMutations?: boolean,
  * }} options
  */
 export function createNocketClient(options) {
@@ -89,6 +96,16 @@ export function createNocketClient(options) {
       ? parseCheckpointBytes(options.checkpoint)
       : null;
   const checkpointKey = computeCheckpointKey(checkpointBytes);
+  if (
+    options.allowFollowerMutations !== undefined &&
+    typeof options.allowFollowerMutations !== "boolean"
+  ) {
+    throw new PackMoldError(
+      "invalid_client_options",
+      "allowFollowerMutations must be a boolean when provided"
+    );
+  }
+  const allowFollowerMutations = options.allowFollowerMutations === true;
   const parsedFilters =
     options.filters !== undefined && options.filters !== null
       ? parseFilterConfig(options.filters, mirrorOrigin, null)
@@ -102,10 +119,19 @@ export function createNocketClient(options) {
     lockSuffixParts.push(filterConfigKey);
   }
   const defaultLockSuffix = lockSuffixParts.join(":");
-  const lockName =
-    typeof options.lockName === "string" && options.lockName.length > 0
-      ? options.lockName
-      : `nocket:leader:v1:${defaultLockSuffix}`;
+  let lockName;
+  if (options.lockName !== undefined) {
+    const parsedLockName = parseStorageScope(options.lockName);
+    if (parsedLockName === null) {
+      throw new PackMoldError(
+        "invalid_storage_scope",
+        "lockName must be a trimmed non-empty string"
+      );
+    }
+    lockName = parsedLockName;
+  } else {
+    lockName = parseStorageScope(`nocket:leader:v1:${defaultLockSuffix}`);
+  }
   const channelName =
     typeof options.channelName === "string" && options.channelName.length > 0
       ? options.channelName
@@ -168,6 +194,9 @@ export function createNocketClient(options) {
       postToWorker({ type: cmdType });
       return;
     }
+    if (cmdType === "reset" && !allowFollowerMutations) {
+      return;
+    }
     broadcast({ kind: "cmd", mirrorOrigin, checkpointKey, filterConfigKey, cmd: cmdType });
   }
 
@@ -177,6 +206,9 @@ export function createNocketClient(options) {
     }
     if (role === "leader" && worker !== null) {
       postToWorker({ type: cmdType, ...payload });
+      return;
+    }
+    if (!allowFollowerMutations) {
       return;
     }
     broadcast({
@@ -246,7 +278,7 @@ export function createNocketClient(options) {
         snapshot: failedWorkerStatus,
       });
     });
-    const startMsg = { type: "start", mirrorOrigin, poll };
+    const startMsg = { type: "start", mirrorOrigin, poll, storageScope: lockName };
     if (checkpointBytes !== null) {
       startMsg.checkpoint = new Uint8Array(checkpointBytes);
     }
@@ -291,14 +323,19 @@ export function createNocketClient(options) {
       if (msg.kind === "cmd" && role === "leader") {
         if (typeof msg.cmd === "string" && VALID_FOLLOWER_CMDS.has(msg.cmd)) {
           postToWorker({ type: msg.cmd });
+        } else if (allowFollowerMutations && msg.cmd === "reset") {
+          postToWorker({ type: "reset" });
         } else if (
+          allowFollowerMutations &&
           (msg.cmd === "filter_add_watch" || msg.cmd === "filter_remove_watch") &&
           isValidWatchInput(msg.firstName)
         ) {
           postToWorker({ type: msg.cmd, firstName: msg.firstName });
         } else if (
+          allowFollowerMutations &&
           msg.cmd === "filter_set_watchlist" &&
           Array.isArray(msg.firstNames) &&
+          msg.firstNames.length <= MAX_BROADCAST_WATCHLIST_LEN &&
           msg.firstNames.every((s) => isValidWatchInput(s))
         ) {
           postToWorker({ type: "filter_set_watchlist", firstNames: [...msg.firstNames] });
@@ -306,13 +343,14 @@ export function createNocketClient(options) {
         return;
       }
       if (msg.kind === "status" && role === "follower") {
-        if (
-          msg.snapshot &&
-          typeof msg.snapshot === "object" &&
-          msg.snapshot.mirrorOrigin === mirrorOrigin &&
-          (msg.snapshot.checkpoint === null) === (checkpointKey === null)
-        ) {
-          emit(composeStatus(msg.snapshot, "follower"));
+        const molded = moldBroadcastStatusSnapshot(
+          msg.snapshot,
+          mirrorOrigin,
+          checkpointKey !== null,
+          parsedFilters !== null
+        );
+        if (molded !== null) {
+          emit(composeStatus(molded, "follower"));
         }
       }
     });

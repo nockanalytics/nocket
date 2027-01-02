@@ -31,6 +31,9 @@ tokio-stream = { version = "0.1", features = ["net"] }
 tonic = { workspace = true, features = ["channel", "router", "server", "tls-ring", "tls-webpki-roots"] }
 webpki-roots = "1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 nocket-pow = { path = "../nocket-pow" }
 tokio = { version = "1", features = ["io-util"] }

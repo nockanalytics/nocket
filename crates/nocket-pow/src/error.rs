@@ -11,8 +11,22 @@ pub enum VerifyError {
     InvalidBase58Digest,
     /// Non-canonical `BigNum` byte encoding (empty, overlong, or trailing zero byte).
     NonCanonicalBigNum,
+    /// `Target` is zero (invalid consensus difficulty target).
+    TargetIsZero,
     /// `Target` exceeds the consensus target ceiling (`AI_POW_MAX_CONSENSUS_TARGET` or `MAX_TIP5_ATOM`).
     TargetAboveMax,
+    /// Header `epoch_counter` is not strictly below `BLOCKS_PER_EPOCH` (`2016`).
+    InvalidEpochCounter(u64),
+    /// Consecutive header `epoch_counter` is not `(prev.epoch_counter + 1) % BLOCKS_PER_EPOCH`.
+    ContinuityEpochCounterMismatch,
+    /// Header `timestamp` is strictly below the consensus `MTP_11` median-time-past bound.
+    TimestampBelowMedian,
+    /// Header `timestamp` exceeds wall-clock `now + MAX_FUTURE_TIMESTAMP_SECS`.
+    TimestampTooFarInFuture,
+    /// Header `target` violates consensus `aserti3-2d` difficulty bounds or exact regime anchor target.
+    TargetOutOfAsertBounds,
+    /// Block work dropped below the anti-forgery cross-lane window bound (`> MAX_CROSS_LANE_WORK_DROP`).
+    WorkCollapseDetected,
     /// `T * F` overflowed 256 bits.
     ThresholdOverflow,
     /// Degenerate or zero-rank Pearl matrix shape.
@@ -125,7 +139,42 @@ impl fmt::Display for VerifyError {
                 write!(f, "invalid or non-canonical base58 Tip5 digest")
             }
             Self::NonCanonicalBigNum => write!(f, "non-canonical little-endian bignum encoding"),
+            Self::TargetIsZero => write!(f, "consensus target must be non-zero"),
             Self::TargetAboveMax => write!(f, "target exceeds maximum consensus target"),
+            Self::InvalidEpochCounter(ep) => {
+                write!(
+                    f,
+                    "epoch_counter {ep} is not below BLOCKS_PER_EPOCH ({})",
+                    crate::asert::BLOCKS_PER_EPOCH
+                )
+            }
+            Self::ContinuityEpochCounterMismatch => {
+                write!(
+                    f,
+                    "header epoch_counter does not match (previous + 1) % BLOCKS_PER_EPOCH"
+                )
+            }
+            Self::TimestampBelowMedian => {
+                write!(
+                    f,
+                    "header timestamp is strictly below median-time-past (MTP-11)"
+                )
+            }
+            Self::TimestampTooFarInFuture => {
+                write!(
+                    f,
+                    "header timestamp exceeds wall clock + MAX_FUTURE_TIMESTAMP_SECS"
+                )
+            }
+            Self::TargetOutOfAsertBounds => {
+                write!(f, "header target violates consensus aserti3-2d bounds")
+            }
+            Self::WorkCollapseDetected => {
+                write!(
+                    f,
+                    "block work collapsed beyond cross-lane anti-forgery threshold"
+                )
+            }
             Self::ThresholdOverflow => {
                 write!(f, "effective jackpot threshold T * F overflowed u256")
             }

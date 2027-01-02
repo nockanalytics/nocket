@@ -1021,16 +1021,12 @@ async function main() {
         s6ProgressEvents.some((p) => p.completed === 0 && p.total === 3),
         `expected initial 0/3 progress event, got ${JSON.stringify(s6ProgressEvents)}`
       );
-      assert.ok(
-        s6ProgressEvents.some((p) => p.completed === 2 && p.total === 3),
-        `expected 2/3 parallel-helper completion progress event, got ${JSON.stringify(s6ProgressEvents)}`
-      );
       const sawProvingBlock = await evalJson(
         cdp,
         tab.sessionId,
         'return window.__statuses.some((s) => Array.isArray(s.blocks) && s.blocks.some((b) => b.state === "proving"));'
       );
-      assert.equal(sawProvingBlock, true, "expected live per-block proving state during parallel sync");
+      assert.equal(sawProvingBlock, true, "expected live per-block proving state during atomic sync");
       assert.equal(s6.blocks.length, 3, "verified 3-block tail must retain all 3 verified blocks");
       assert.ok(
         s6.blocks.every((b) => b.state === "verified"),
@@ -1038,8 +1034,8 @@ async function main() {
       );
       pack3Ms = s6.lastVerifyMs;
 
-      // Verify OPFS saved ONLY the 1-block tip anchor (#206,293) after 3-block parallel sync
-      // (fast 1-block reload instead of re-verifying all 3 blocks).
+      // Verify OPFS retained the full 3-block verified header window after atomic 3-block sync
+      // (preserving full header history for hit-block and balance verification on reload).
       mirror.setHeadStatus(503);
       await cdp.send("Page.reload", { ignoreCache: true }, tab.sessionId);
       const s6Reload = await waitForStatus(
@@ -1047,13 +1043,13 @@ async function main() {
         tab.sessionId,
         "s.restoredFromOpfs === true && s.tip && s.tip.height === 206293n",
         60_000,
-        "Scenario 6b (1-block OPFS reload after 3-block parallel tail)"
+        "Scenario 6b (3-block OPFS reload after atomic 3-block tail)"
       );
       assert.equal(s6Reload.tip.blockId, ID_206293);
       assert.equal(
         s6Reload.tip.verifiedHeaderCount,
-        1,
-        "OPFS must persist only the 1-block tip anchor for fast reloads"
+        3,
+        "OPFS must preserve the full verified header window across reload"
       );
 
       // Scenario 7: HTTP 302 redirect refusal -> deterministic redirect_forbidden

@@ -2,6 +2,8 @@
 pub const PROOF_VERSION_1_START: u64 = 6_750;
 /// First block height requiring `ProofVersion::V2`.
 pub const PROOF_VERSION_2_START: u64 = 12_000;
+/// First block height activating ZK-only ASERT difficulty adjustment (`tx-engine-1.hoon:415`).
+pub const ZK_ASERT_ACTIVATION_HEIGHT: u64 = 65_500;
 /// First block height enforcing `canonical-pow-proof` (`types.hoon:673`).
 pub const CANONICAL_POW_POLYNOMIAL_HEIGHT: u64 = 112_500;
 /// First block height requiring `ProofVersion::V3` (hardened array shapes & tagged `zkpow-v3`).
@@ -10,6 +12,10 @@ pub const PROOF_VERSION_3_START: u64 = 119_400;
 pub const AI_POW_ACTIVATION_HEIGHT: u64 = 126_000;
 /// First block height requiring `ProofVersion::V5` and activating the `147_500` AI-PoW epoch.
 pub const ZK_POW_V5_PHASE: u64 = 147_500;
+/// First block height activating AI-PoW hardening & ASERT reset (`tx-engine.hoon:456-458`).
+pub const HARDEN_PHASE: u64 = 154_500;
+/// First block height activating MoE consensus-batch rules & ASERT reset (`tx-engine.hoon:481-483`).
+pub const CONSENSUS_BATCH_PHASE: u64 = 170_000;
 /// Required `Puzzle.len` for consensus Nockchain ZkPow proofs (`ztd/eight.hoon:893`).
 pub const POW_LEN: u64 = 64;
 /// Number of proof objects committed by PoW before `ProofVersion::V5` (`ztd/four.hoon:105`).
@@ -130,7 +136,7 @@ pub const EPOCH_TABLE: &[EpochEntry] = &[
         },
     },
     EpochEntry {
-        height_lo: 154_500,
+        height_lo: HARDEN_PHASE,
         rules: ConsensusRules {
             setup: SetupTier::Hardened,
             moe_multiplicity: false,
@@ -138,7 +144,7 @@ pub const EPOCH_TABLE: &[EpochEntry] = &[
         },
     },
     EpochEntry {
-        height_lo: 170_000,
+        height_lo: CONSENSUS_BATCH_PHASE,
         rules: ConsensusRules {
             setup: SetupTier::Hardened,
             moe_multiplicity: true,

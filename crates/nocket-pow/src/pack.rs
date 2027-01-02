@@ -5,6 +5,10 @@ use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use crate::asert::{
+    check_epoch_counter_link, check_sequence_consensus, check_single_header_consensus,
+    SequenceHeaderRef,
+};
 use crate::bignum::{block_work, BigNum, Target, Work};
 use crate::error::{PackError, VerifyError};
 use crate::header::{
@@ -147,14 +151,16 @@ pub fn verify_page(jammed_page_bytes: &[u8]) -> Result<Header, VerifyError> {
     )
 }
 
-/// Pure continuity link verifier (`TC-12`), invoked by `verify_header_pack` before PoW checks (`SEC-01`).
+/// Pure chain-accounting link verifier (`TC-12`), invoked before PoW checks (`SEC-01`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn check_header_link(
     prev_id: Digest,
     prev_height: u64,
+    prev_epoch_counter: u64,
     prev_work: &Work,
     cur_parent: Digest,
     cur_height: u64,
+    cur_epoch_counter: u64,
     cur_pow_kind: ProofKind,
     cur_target: &Target,
     cur_work: &Work,
@@ -165,6 +171,7 @@ pub(crate) fn check_header_link(
     if prev_height.checked_add(1) != Some(cur_height) {
         return Err(VerifyError::ContinuityHeightMismatch);
     }
+    check_epoch_counter_link(prev_epoch_counter, cur_epoch_counter)?;
     let delta = block_work(cur_height, cur_pow_kind, cur_target)?;
     let expected_work = prev_work.checked_add(&delta)?;
     if cur_work != &expected_work {
@@ -198,6 +205,8 @@ pub struct SplitPackEntry {
     pub height: u64,
     pub block_id: Digest,
     pub parent: Digest,
+    pub timestamp: u64,
+    pub epoch_counter: u64,
     pub target: Target,
     pub accumulated_work: Work,
     pub pow_kind: ProofKind,
@@ -308,50 +317,115 @@ fn parse_npk1_candidates(pack_bytes: &[u8]) -> Result<Vec<CandidateHeader<'_>>, 
         .collect())
 }
 
-/// Pass 2: cheap O(N) version, height-activation, and consecutive `block_work` continuity check.
-fn check_candidates_pre_stark(
-    candidates: &[CandidateHeader<'_>],
+/// Shared borrowed view over untrusted pre-STARK candidate headers (`CandidateHeader` and `ParsedPage`).
+struct PreStarkView<'a> {
+    version: u32,
+    declared_block_id: Digest,
+    parent: Digest,
+    height: u64,
+    timestamp: u64,
+    epoch_counter: u64,
+    pow_kind: ProofKind,
+    target: &'a Target,
+    accumulated_work: &'a Work,
+}
+
+/// Pass 2: single-owner cheap O(N) pre-STARK validator shared by `verify_header_pack`,
+/// `concat_header_packs`, `split_header_pack`, and `pack_verified_pages`.
+fn check_sequence_pre_stark(
+    entries: &[PreStarkView<'_>],
     anchor: Option<&Header>,
 ) -> Result<(), VerifyError> {
-    if candidates.is_empty() {
+    if entries.is_empty() {
         return Err(VerifyError::EmptyPack);
     }
-    for c in candidates {
+    for c in entries {
         if c.version != 1 {
             return Err(VerifyError::InvalidPageStructure(
                 "blocks require page version 1",
             ));
         }
         check_height_activation(c.height, c.pow_kind)?;
+        check_single_header_consensus(c.height, c.epoch_counter, c.pow_kind, c.target)?;
     }
     if let Some(prev) = anchor {
-        let cur = &candidates[0];
+        let cur = &entries[0];
         check_header_link(
             prev.block_id(),
             prev.height(),
+            prev.epoch_counter(),
             prev.accumulated_work(),
             cur.parent,
             cur.height,
+            cur.epoch_counter,
             cur.pow_kind,
-            &cur.target,
-            &cur.accumulated_work,
+            cur.target,
+            cur.accumulated_work,
         )?;
     }
-    for pair in candidates.windows(2) {
+    for pair in entries.windows(2) {
         let prev = &pair[0];
         let cur = &pair[1];
         check_header_link(
             prev.declared_block_id,
             prev.height,
-            &prev.accumulated_work,
+            prev.epoch_counter,
+            prev.accumulated_work,
             cur.parent,
             cur.height,
+            cur.epoch_counter,
             cur.pow_kind,
-            &cur.target,
-            &cur.accumulated_work,
+            cur.target,
+            cur.accumulated_work,
         )?;
     }
-    Ok(())
+    let anchor_ref: [SequenceHeaderRef<'_>; 1];
+    let ancestors: &[SequenceHeaderRef<'_>] = match anchor {
+        Some(prev) => {
+            anchor_ref = [SequenceHeaderRef {
+                height: prev.height(),
+                timestamp: prev.timestamp(),
+                epoch_counter: prev.epoch_counter(),
+                pow_kind: prev.pow_kind(),
+                target: prev.target(),
+            }];
+            &anchor_ref
+        }
+        None => &[],
+    };
+    let seq_refs: Vec<SequenceHeaderRef<'_>> = entries
+        .iter()
+        .map(|c| SequenceHeaderRef {
+            height: c.height,
+            timestamp: c.timestamp,
+            epoch_counter: c.epoch_counter,
+            pow_kind: c.pow_kind,
+            target: c.target,
+        })
+        .collect();
+    check_sequence_consensus(ancestors, &seq_refs, None)
+}
+
+/// Pass 2 adapter over [`CandidateHeader`].
+fn check_candidates_pre_stark(
+    candidates: &[CandidateHeader<'_>],
+    anchor: Option<&Header>,
+) -> Result<(), VerifyError> {
+    let views: Vec<PreStarkView<'_>> = candidates
+        .iter()
+        .map(|c| PreStarkView {
+            version: c.version,
+            declared_block_id: c.declared_block_id,
+            parent: c.parent,
+            height: c.height,
+            timestamp: c.timestamp,
+            epoch_counter: c.epoch_counter,
+            pow_kind: c.pow_kind,
+            target: &c.target,
+            accumulated_work: &c.accumulated_work,
+        })
+        .collect();
+    check_sequence_pre_stark(&views, anchor)
 }
 
 /// Verify an `NPK1` binary proof pack (and optional anchor continuity) and return verified `Header`s.
@@ -498,6 +572,8 @@ pub fn split_header_pack(
             height: c.height,
             block_id: c.declared_block_id,
             parent: c.parent,
+            timestamp: c.timestamp,
+            epoch_counter: c.epoch_counter,
             target: c.target,
             accumulated_work: c.accumulated_work,
             pow_kind: c.pow_kind,
@@ -585,24 +661,22 @@ pub fn pack_verified_pages(
         parsed_pages.push(parse_v1_page(raw)?);
     }
 
-    // Pass 2: cheap O(N) height-activation and continuity pre-pass (0 re-jamming, 0 STARKs).
-    for p in &parsed_pages {
-        check_height_activation(p.height, p.pow_kind)?;
-    }
-    for pair in parsed_pages.windows(2) {
-        let prev = &pair[0];
-        let cur = &pair[1];
-        check_header_link(
-            prev.declared_block_id,
-            prev.height,
-            &prev.accumulated_work,
-            cur.parent,
-            cur.height,
-            cur.pow_kind,
-            &cur.target,
-            &cur.accumulated_work,
-        )?;
-    }
+    // Pass 2: cheap O(N) height-activation, consensus target/epoch/MTP/ASERT, and continuity pre-pass.
+    let views: Vec<PreStarkView<'_>> = parsed_pages
+        .iter()
+        .map(|p| PreStarkView {
+            version: p.version,
+            declared_block_id: p.declared_block_id,
+            parent: p.parent,
+            height: p.height,
+            timestamp: p.timestamp,
+            epoch_counter: p.epoch_counter,
+            pow_kind: p.pow_kind,
+            target: &p.target,
+            accumulated_work: &p.accumulated_work,
+        })
+        .collect();
+    check_sequence_pre_stark(&views, None)?;
 
     // Pass 3: re-jam pow_artifact once per page and enforce exact encoded NPK1 ceiling before STARKs.
     let mut total_len = 8usize;
@@ -870,9 +944,11 @@ mod tests {
             check_header_link(
                 h0.block_id(),
                 h0.height(),
+                h0.epoch_counter(),
                 h0.accumulated_work(),
                 h1.parent(),
                 h1.height(),
+                h1.epoch_counter(),
                 h1.pow_kind(),
                 h1.target(),
                 h1.accumulated_work(),
@@ -885,14 +961,33 @@ mod tests {
             check_header_link(
                 h0.block_id(),
                 h0.height(),
+                h0.epoch_counter(),
                 h0.accumulated_work(),
                 h1.parent(),
                 h1.height() + 1,
+                h1.epoch_counter(),
                 h1.pow_kind(),
                 h1.target(),
                 h1.accumulated_work(),
             ),
             Err(VerifyError::ContinuityHeightMismatch)
+        );
+
+        // Parent & height match, epoch_counter mutated -> ContinuityEpochCounterMismatch
+        assert_eq!(
+            check_header_link(
+                h0.block_id(),
+                h0.height(),
+                h0.epoch_counter(),
+                h0.accumulated_work(),
+                h1.parent(),
+                h1.height(),
+                (h1.epoch_counter() + 1) % 2_016,
+                h1.pow_kind(),
+                h1.target(),
+                h1.accumulated_work(),
+            ),
+            Err(VerifyError::ContinuityEpochCounterMismatch)
         );
 
         // Parent & height match, accumulated_work mutated -> ContinuityWorkMismatch
@@ -905,9 +1000,11 @@ mod tests {
             check_header_link(
                 h0.block_id(),
                 h0.height(),
+                h0.epoch_counter(),
                 h0.accumulated_work(),
                 h1.parent(),
                 h1.height(),
+                h1.epoch_counter(),
                 h1.pow_kind(),
                 h1.target(),
                 &bad_work,
@@ -933,9 +1030,11 @@ mod tests {
             check_header_link(
                 h291.block_id(),
                 h291.height(),
+                h291.epoch_counter(),
                 h291.accumulated_work(),
                 h292.parent(),
                 h292.height(),
+                h292.epoch_counter(),
                 ProofKind::ZkPow,
                 h292.target(),
                 h292.accumulated_work(),
@@ -946,9 +1045,11 @@ mod tests {
             check_header_link(
                 h291.block_id(),
                 h291.height(),
+                h291.epoch_counter(),
                 h291.accumulated_work(),
                 h292.parent(),
                 h292.height(),
+                h292.epoch_counter(),
                 ProofKind::AiPow,
                 h292.target(),
                 h292.accumulated_work(),
@@ -959,9 +1060,11 @@ mod tests {
             check_header_link(
                 h292.block_id(),
                 h292.height(),
+                h292.epoch_counter(),
                 h292.accumulated_work(),
                 h293.parent(),
                 h293.height(),
+                h293.epoch_counter(),
                 ProofKind::AiPow,
                 h293.target(),
                 h293.accumulated_work(),
@@ -972,9 +1075,11 @@ mod tests {
             check_header_link(
                 h292.block_id(),
                 h292.height(),
+                h292.epoch_counter(),
                 h292.accumulated_work(),
                 h293.parent(),
                 h293.height(),
+                h293.epoch_counter(),
                 ProofKind::ZkPow,
                 h293.target(),
                 h293.accumulated_work(),
@@ -1088,30 +1193,54 @@ mod tests {
             Err(VerifyError::PuzzleMismatch)
         );
 
-        // 2. TC-03 ZkPowTargetNotMet: construct a valid-shape V5 puzzle bound to new_commit
-        //    under target = 0 (< proof_to_pow), with matching declared_block_id so steps 1..=6
-        //    all pass and step 7 fires ZkPowTargetNotMet.
+        // 2a. Zero consensus target fails closed pre-STARK with TargetIsZero.
         let zero_target = Target::new(BigNum::from_u128(0));
-        let zero_commit = compute_block_commitment(
+        assert_eq!(
+            verify_candidate(
+                CandidateHeader {
+                    version: parsed.version,
+                    declared_block_id: parsed.declared_block_id,
+                    parent: parsed.parent,
+                    tx_ids_root: parsed.tx_ids_root,
+                    coinbase_root: parsed.coinbase_root,
+                    height: parsed.height,
+                    timestamp: parsed.timestamp,
+                    epoch_counter: parsed.epoch_counter,
+                    target: zero_target,
+                    accumulated_work: parsed.accumulated_work.clone(),
+                    msg: &parsed.msg,
+                    pow_kind: ProofKind::ZkPow,
+                    pow_payload: PowPayload::CuedNoun(&parsed.pow_artifact),
+                },
+                Some(&table),
+            ),
+            Err(VerifyError::TargetIsZero)
+        );
+
+        // 2b. TC-03 ZkPowTargetNotMet: construct a valid-shape V5 puzzle bound to new_commit
+        //     under target = 1 (< proof_to_pow), with matching declared_block_id so steps 1..=6
+        //     all pass and step 7 fires ZkPowTargetNotMet.
+        let min_target = Target::new(BigNum::from_u128(1));
+        let min_commit = compute_block_commitment(
             parsed.parent,
             parsed.tx_ids_root,
             parsed.coinbase_root,
             parsed.timestamp,
             parsed.epoch_counter,
-            &zero_target,
+            &min_target,
             &parsed.accumulated_work,
             parsed.height,
             &parsed.msg,
         )
         .ok()
-        .unwrap_or_else(|| panic!("zero_commit"));
+        .unwrap_or_else(|| panic!("min_commit"));
         let zero_nonce = Digest::from_belts([0; 5])
             .ok()
             .unwrap_or_else(|| panic!("zero nonce"));
         let puz_obj = Noun::cell(
             Noun::from_atom_bytes_trimmed(b"puzzle"),
             Noun::cell(
-                zero_commit.to_noun(),
+                min_commit.to_noun(),
                 Noun::cell(
                     zero_nonce.to_noun(),
                     Noun::cell(Noun::from_u64(POW_LEN), Noun::zero()),
@@ -1131,11 +1260,11 @@ mod tests {
         let synth_pow_atom = proof_to_pow(&synth_proof)
             .ok()
             .unwrap_or_else(|| panic!("proof_to_pow"));
-        assert!(synth_pow_atom > *zero_target.as_bignum());
+        assert!(synth_pow_atom > *min_target.as_bignum());
         let synth_hash = hash_proof_for_block(&synth_proof)
             .ok()
             .unwrap_or_else(|| panic!("hash synth proof"));
-        let synth_block_id = compute_zk_pow_block_id(synth_hash, zero_commit)
+        let synth_block_id = compute_zk_pow_block_id(synth_hash, min_commit)
             .ok()
             .unwrap_or_else(|| panic!("synth block_id"));
         assert_eq!(
@@ -1149,7 +1278,7 @@ mod tests {
                     height: parsed.height,
                     timestamp: parsed.timestamp,
                     epoch_counter: parsed.epoch_counter,
-                    target: zero_target,
+                    target: min_target,
                     accumulated_work: parsed.accumulated_work,
                     msg: &parsed.msg,
                     pow_kind: ProofKind::ZkPow,
@@ -1456,9 +1585,11 @@ mod tests {
             check_header_link(
                 p291.declared_block_id,
                 p291.height,
+                p291.epoch_counter,
                 &p291.accumulated_work,
                 p292_bad.parent,
                 p292_bad.height,
+                p292_bad.epoch_counter,
                 p292_bad.pow_kind,
                 &p292_bad.target,
                 &p292_bad.accumulated_work,

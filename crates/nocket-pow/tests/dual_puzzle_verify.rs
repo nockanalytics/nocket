@@ -250,9 +250,11 @@ fn mainnet_three_block_mixed_chain_pack_and_adversarial_negatives() {
     assert_eq!(pack_zk[zk_tag_off], ProofKind::ZkPow.npk1_tag());
     let mut spoof_zk_as_ai = pack_zk.clone();
     spoof_zk_as_ai[zk_tag_off] = ProofKind::AiPow.npk1_tag();
+    // ZkPow #206,292 carries a 35-byte target > AI_POW_MAX_CONSENSUS_TARGET, so spoofing it as
+    // AiPow fails closed in O(1) pre-STARK target bounds before cueing/Tip5.
     assert_eq!(
         verify_header_pack(&spoof_zk_as_ai, None),
-        Err(VerifyError::BlockIdMismatch)
+        Err(VerifyError::TargetAboveMax)
     );
 
     let pack_ai = ok_or_panic(encode_header_pack(&[(&h291, &p291)]), "encode pack_ai");

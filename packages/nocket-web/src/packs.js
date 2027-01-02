@@ -13,17 +13,21 @@ export const NKC1_PREFIX_KEY_BYTES =
   NKC1_MAGIC_BYTES.length + MAX_CHECKPOINT_ANCHOR_BYTES + CHECKPOINT_PROOF_HEADER_BYTES;
 
 export const DEFAULT_RPC_TIMEOUT_MS = 15_000;
+export const DEFAULT_MIRROR_FETCH_TIMEOUT_MS = 15_000;
+export const MAX_WASM_BINARY_BYTES = 16 * 1024 * 1024;
 
 const MIN_POLL_INTERVAL_MS = 5_000;
 const MAX_POLL_INTERVAL_MS = 300_000;
 const MAX_TIMER_MS = 2_147_483_647;
-const MAX_U64 = 18446744073709551615n;
+export const MAX_U64 = 18446744073709551615n;
+export const MAX_U128 = (1n << 128n) - 1n;
 
-const CANONICAL_DEC_RE = /^(?:0|[1-9][0-9]*)$/;
+export const CANONICAL_DEC_RE = /^(?:0|[1-9][0-9]*)$/;
 export const HEX_16_RE = /^[0-9a-f]{16}$/;
 export const HEX_64_RE = /^[0-9a-f]{64}$/;
-const HEX_WORK_RE = /^0x(?:0|[1-9a-f][0-9a-f]*)$/;
-const BASE58_CHARS_RE = /^[1-9A-HJ-NP-Za-km-z]+$/;
+export const HEX_WORK_RE = /^0x(?:0|[1-9a-f][0-9a-f]*)$/;
+export const BASE58_CHARS_RE = /^[1-9A-HJ-NP-Za-km-z]+$/;
+export const VALID_STORAGE_MODES = new Set(["opfs", "memory"]);
 const CONTENT_LENGTH_RE = /^[0-9]+$/;
 const CHROME_EXTENSION_ID_RE = /^[a-p]{32}$/;
 // eslint-disable-next-line no-control-regex
@@ -122,7 +126,13 @@ const VERIFIED_TIP_KEYS = new Set([
   "accumulated_work_hex",
   "verified_header_count",
 ]);
-const PACK_PLAN_KEYS = new Set(["first_height", "last_height", "verify_from_index", "entries"]);
+const PACK_PLAN_KEYS = new Set([
+  "first_height",
+  "last_height",
+  "verify_from_index",
+  "reorg_fork_height",
+  "entries",
+]);
 const PACK_PLAN_ENTRY_KEYS = new Set(["height", "block_id", "parent", "pow_kind"]);
 
 /**
@@ -758,7 +768,7 @@ export function moldWasmCodeError(err, limits, fallbackCode = "invalid_checkpoin
  */
 export function moldVerifiedTip(obj, limits) {
   assertExactOwnKeys(obj, VERIFIED_TIP_KEYS, "invalid_wasm_json", "verifiedTip");
-  const heightNum = parseSafeNonNegInt(obj.height, "invalid_wasm_json", "tip.height");
+  const height = parseCanonicalU64String(obj.height, "invalid_wasm_json", "tip.height");
   const blockId = parseBase58Digest(obj.block_id, limits.maxBase58Len, "invalid_wasm_json", "tip.block_id");
   const parent = parseBase58Digest(obj.parent, limits.maxBase58Len, "invalid_wasm_json", "tip.parent");
   if (obj.pow_kind !== "aipow" && obj.pow_kind !== "zkpow") {
@@ -775,7 +785,7 @@ export function moldVerifiedTip(obj, limits) {
     "tip.verified_header_count"
   );
   return Object.freeze({
-    height: BigInt(heightNum),
+    height,
     blockId,
     parent,
     powKind: obj.pow_kind,
@@ -825,17 +835,35 @@ export function moldPokeOutcome(rawJson, limits) {
   if (parsed.tag === "verified") {
     assertExactOwnKeys(
       parsed,
-      new Set(["tag", "request_id", "first_height", "last_height", "tip"]),
+      new Set(["tag", "request_id", "first_height", "last_height", "tip", "reorg_fork_height"]),
       "invalid_wasm_json",
       "verifiedOutcome"
     );
-    const firstHeight = BigInt(parseSafeNonNegInt(parsed.first_height, "invalid_wasm_json", "first_height"));
-    const lastHeight = BigInt(parseSafeNonNegInt(parsed.last_height, "invalid_wasm_json", "last_height"));
+    const firstHeight = parseCanonicalU64String(parsed.first_height, "invalid_wasm_json", "first_height");
+    const lastHeight = parseCanonicalU64String(parsed.last_height, "invalid_wasm_json", "last_height");
     if (firstHeight > lastHeight) {
       throw new PackMoldError("invalid_wasm_json", "first_height > last_height");
     }
+    let reorgForkHeight = null;
+    if (parsed.reorg_fork_height !== null) {
+      reorgForkHeight = parseCanonicalU64String(
+        parsed.reorg_fork_height,
+        "invalid_wasm_json",
+        "reorg_fork_height"
+      );
+      if (reorgForkHeight >= lastHeight) {
+        throw new PackMoldError("invalid_wasm_json", "reorg_fork_height >= last_height");
+      }
+    }
     const tip = moldVerifiedTip(parsed.tip, limits);
-    return Object.freeze({ tag: "verified", requestId, firstHeight, lastHeight, tip });
+    return Object.freeze({
+      tag: "verified",
+      requestId,
+      firstHeight,
+      lastHeight,
+      tip,
+      reorgForkHeight,
+    });
   }
   if (parsed.tag === "rejected") {
     assertExactOwnKeys(
@@ -888,8 +916,8 @@ export function moldPackPlan(rawJson, limits) {
     throw new PackMoldError("invalid_wasm_json", "packPlan manifest is invalid JSON");
   }
   assertExactOwnKeys(parsed, PACK_PLAN_KEYS, "invalid_wasm_json", "packPlan");
-  const firstHeight = BigInt(parseSafeNonNegInt(parsed.first_height, "invalid_wasm_json", "packPlan.first_height"));
-  const lastHeight = BigInt(parseSafeNonNegInt(parsed.last_height, "invalid_wasm_json", "packPlan.last_height"));
+  const firstHeight = parseCanonicalU64String(parsed.first_height, "invalid_wasm_json", "packPlan.first_height");
+  const lastHeight = parseCanonicalU64String(parsed.last_height, "invalid_wasm_json", "packPlan.last_height");
   if (firstHeight > lastHeight) {
     throw new PackMoldError("invalid_wasm_json", "packPlan first_height > last_height");
   }
@@ -907,11 +935,22 @@ export function moldPackPlan(rawJson, limits) {
   if (verifyFromIndex >= parsed.entries.length) {
     throw new PackMoldError("invalid_wasm_json", "packPlan.verify_from_index out of bounds");
   }
+  let reorgForkHeight = null;
+  if (parsed.reorg_fork_height !== null) {
+    reorgForkHeight = parseCanonicalU64String(
+      parsed.reorg_fork_height,
+      "invalid_wasm_json",
+      "packPlan.reorg_fork_height"
+    );
+    if (reorgForkHeight >= lastHeight) {
+      throw new PackMoldError("invalid_wasm_json", "packPlan.reorg_fork_height >= last_height");
+    }
+  }
   const entries = [];
   for (let i = 0; i < parsed.entries.length; i += 1) {
     const raw = parsed.entries[i];
     assertExactOwnKeys(raw, PACK_PLAN_ENTRY_KEYS, "invalid_wasm_json", `packPlan.entries[${i}]`);
-    const height = BigInt(parseSafeNonNegInt(raw.height, "invalid_wasm_json", `packPlan.entries[${i}].height`));
+    const height = parseCanonicalU64String(raw.height, "invalid_wasm_json", `packPlan.entries[${i}].height`);
     if (i === 0 && height !== firstHeight) {
       throw new PackMoldError("invalid_wasm_json", "packPlan.entries[0].height != first_height");
     }
@@ -942,6 +981,7 @@ export function moldPackPlan(rawJson, limits) {
     firstHeight,
     lastHeight,
     verifyFromIndex,
+    reorgForkHeight,
     entries: Object.freeze(entries),
   });
 }
@@ -1354,43 +1394,93 @@ export async function readBoundedResponse(response, maxBytes, signal = undefined
 }
 
 /**
+ * Single-owner wall-clock Unix timestamp in seconds (`>= 0n`), failing closed on pre-epoch or
+ * non-finite host clocks so negative values never wrap to `u64::MAX` across `wasm-bindgen`.
+ */
+export function nowUnixSecs(nowMs = Date.now()) {
+  if (typeof nowMs !== "number" || !Number.isFinite(nowMs) || nowMs < 0) {
+    throw new PackMoldError("invalid_wall_clock", "wall clock must be a finite non-negative timestamp");
+  }
+  return BigInt(Math.floor(nowMs / 1000));
+}
+
+/**
+ * Single-owner lowercase hex encoder over a `Uint8Array`.
+ * @param {Uint8Array} bytes
+ */
+export function bytesToHex(bytes) {
+  let hex = "";
+  for (let i = 0; i < bytes.byteLength; i += 1) {
+    hex += bytes[i].toString(16).padStart(2, "0");
+  }
+  return hex;
+}
+
+/**
  * Lowercase 64-character SHA-256 hex digest using WebCrypto `crypto.subtle`.
  * @param {Uint8Array} bytes
  */
 export async function sha256Hex(bytes) {
   const digest = await crypto.subtle.digest("SHA-256", bytes);
-  const view = new Uint8Array(digest);
-  let hex = "";
-  for (let i = 0; i < view.length; i += 1) {
-    hex += view[i].toString(16).padStart(2, "0");
-  }
-  return hex;
+  return bytesToHex(new Uint8Array(digest));
 }
 
-async function fetchMirrorBytes(fetchImpl, url, maxBytes) {
-  let response;
-  try {
-    response = await fetchImpl(url, {
-      method: "GET",
-      mode: "cors",
-      credentials: "omit",
-      redirect: "manual",
-      cache: "no-store",
-    });
-  } catch (err) {
-    throw new PackMoldError("network_error", err instanceof Error ? err.message : String(err));
+/**
+ * Single-owner bounded GET helper for mirror manifests, proof packs, and compact block filters.
+ */
+export async function fetchMirrorBytes(
+  fetchImpl,
+  url,
+  maxBytes,
+  { signal = undefined, timeoutMs = DEFAULT_MIRROR_FETCH_TIMEOUT_MS, redirect = "manual" } = {}
+) {
+  if (signal && signal.aborted) {
+    throw new PackMoldError("aborted", "mirror request aborted");
   }
-  return readBoundedResponse(response, maxBytes);
+  const guard = composeTimeoutSignal(signal, timeoutMs);
+  try {
+    let response;
+    try {
+      response = await fetchImpl(url, {
+        method: "GET",
+        mode: "cors",
+        credentials: "omit",
+        redirect,
+        cache: "no-store",
+        referrerPolicy: "no-referrer",
+        signal: guard.signal,
+      });
+    } catch (err) {
+      if (guard.isTimedOut()) {
+        throw new PackMoldError("timeout", "mirror request timed out");
+      }
+      if (signal && signal.aborted) {
+        throw new PackMoldError("aborted", "mirror request aborted");
+      }
+      throw new PackMoldError("network_error", err instanceof Error ? err.message : String(err));
+    }
+    try {
+      return await readBoundedResponse(response, maxBytes, guard.signal);
+    } catch (err) {
+      if (guard.isTimedOut()) {
+        throw new PackMoldError("timeout", "mirror response timed out");
+      }
+      throw err;
+    }
+  } finally {
+    guard.cleanup();
+  }
 }
 
 /**
  * Shared production `fetch_head` interpreter enforcing CORS/redirect/size/manifest molds.
  */
-export async function runFetchHead(fetchImpl, mirrorOrigin, limits) {
+export async function runFetchHead(fetchImpl, mirrorOrigin, limits, opts = {}) {
   const bytes = await fetchMirrorBytes(
     fetchImpl,
     `${mirrorOrigin}/${HEAD_MANIFEST_PATH}`,
-    MAX_HEAD_JSON_BYTES
+    MAX_HEAD_JSON_BYTES,
+    { ...opts, redirect: "manual" }
   );
   return parseHeadManifest(bytes, limits);
 }
@@ -1398,11 +1488,12 @@ export async function runFetchHead(fetchImpl, mirrorOrigin, limits) {
 /**
  * Shared production `fetch_pack` interpreter used by `worker.js` and tested in `sync.test.mjs` (`TC-14`).
  */
-export async function runFetchPack(fetchImpl, mirrorOrigin, card, limits) {
+export async function runFetchPack(fetchImpl, mirrorOrigin, card, limits, opts = {}) {
   const bytes = await fetchMirrorBytes(
     fetchImpl,
     `${mirrorOrigin}/${card.path}`,
-    limits.maxProofPackBytes
+    limits.maxProofPackBytes,
+    { ...opts, redirect: "manual" }
   );
   if (bytes.byteLength !== card.expectedByteLen) {
     throw new PackMoldError(
@@ -1584,14 +1675,13 @@ export async function postGrpcWebUnary(
     }
 
     const statusRaw = response.headers ? response.headers.get("grpc-status") : null;
-    let httpGrpcStatusOk = false;
+    let httpGrpcStatus = "absent";
     if (statusRaw !== null) {
-      const trimmedStatus = statusRaw.trim();
-      if (trimmedStatus !== "0") {
+      if (!/^[ \t]*0[ \t]*$/.test(statusRaw)) {
         await cancelBodyQuietly(response);
-        throw new PackMoldError("grpc_status_error", `non-zero HTTP grpc-status: ${trimmedStatus}`);
+        throw new PackMoldError("grpc_status_error", "non-zero HTTP grpc-status header");
       }
-      httpGrpcStatusOk = true;
+      httpGrpcStatus = "ok";
     }
 
     let bytes;
@@ -1603,7 +1693,7 @@ export async function postGrpcWebUnary(
       }
       throw err;
     }
-    return Object.freeze({ bytes, httpGrpcStatusOk });
+    return Object.freeze({ bytes, httpGrpcStatus });
   } finally {
     guard.cleanup();
   }

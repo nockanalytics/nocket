@@ -11,6 +11,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::aipow::verify_ai_pow_artifact_noun;
+use crate::asert::check_single_header_consensus;
 use crate::bignum::{digest_belts_to_u320_le, BigNum, Target, Work};
 use crate::epoch::{epoch_for_height, ProofVersion, AI_POW_ACTIVATION_HEIGHT};
 use crate::error::VerifyError;
@@ -347,6 +348,12 @@ pub(crate) fn verify_candidate(
         ));
     }
     check_height_activation(candidate.height, candidate.pow_kind)?;
+    check_single_header_consensus(
+        candidate.height,
+        candidate.epoch_counter,
+        candidate.pow_kind,
+        &candidate.target,
+    )?;
 
     // 1. Recompute canonical block_commitment via Tip5 hash-hashable (shared by both lanes).
     let block_commitment = compute_block_commitment(

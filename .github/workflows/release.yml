@@ -130,7 +130,7 @@ jobs:
         run: |
           CARGO_HOME_EFF="${CARGO_HOME:-$HOME/.cargo}"
           RUSTUP_HOME_EFF="${RUSTUP_HOME:-$HOME/.rustup}"
-          export RUSTFLAGS="--remap-path-prefix=${GITHUB_WORKSPACE}=/build --remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=${RUSTUP_HOME_EFF}=/rustup"
+          export RUSTFLAGS="--remap-path-prefix=${HOME}=/home_redacted --remap-path-prefix=${CARGO_HOME_EFF}=/cargo --remap-path-prefix=${RUSTUP_HOME_EFF}=/rustup --remap-path-prefix=${GITHUB_WORKSPACE}=/build"
           if [ "$RUNNER_OS_NAME" = "macOS" ]; then
             export MACOSX_DEPLOYMENT_TARGET="12.0"
           fi

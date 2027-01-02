@@ -694,9 +694,23 @@ test("callGrpcWebUnary enforces path allowlist, strict headers, referrerPolicy, 
     reqBytes,
     SAMPLE_LIMITS
   );
-  assert.equal(okRes.httpGrpcStatusOk, true);
+  assert.equal(okRes.httpGrpcStatus, "ok");
   assert.equal(seenInit.referrerPolicy, "no-referrer");
   assert.equal(seenInit.redirect, "error");
+
+  // Absent grpc-status HTTP header -> "absent"; Unicode whitespace around "0" rejected (strict OWS).
+  const absentRes = await callGrpcWebUnary(
+    async () =>
+      new Response(new Uint8Array([0, 0, 0, 0, 0]), {
+        status: 200,
+        headers: { "content-type": "application/grpc-web+proto" },
+      }),
+    "https://rpc.example",
+    SAMPLE_LIMITS.rpcPathGetBlockDetails,
+    reqBytes,
+    SAMPLE_LIMITS
+  );
+  assert.equal(absentRes.httpGrpcStatus, "absent");
 
   // Timeout aborts hung upstream cleanly.
   await assertRejectsMoldCode(
@@ -737,7 +751,7 @@ test("corrupt watchlist.json surfaces corrupt_watchlist without overwriting OPFS
     getDirectoryHandle: async () => fakeDir,
     removeEntry: async () => {},
     getFileHandle: async (name) => {
-      if (name === ".probe") {
+      if (name.startsWith(".probe")) {
         return { createSyncAccessHandle: async () => ({ close: () => {} }) };
       }
       if (name === "watchlist.json") {
@@ -763,7 +777,7 @@ test("corrupt watchlist.json surfaces corrupt_watchlist without overwriting OPFS
       removedName = name;
     },
     getFileHandle: async (name) => {
-      if (name === ".probe") {
+      if (name.startsWith(".probe")) {
         return { createSyncAccessHandle: async () => ({ close: () => {} }) };
       }
       return {

@@ -6,6 +6,12 @@ const PROTO_FILES: &[&str] = &[
     "proto/nockchain/public/v2/nockchain.proto",
 ];
 
+const BOXED_PATHS: &[&str] = &[
+    ".nockchain.common.v2.Note.note_version.legacy",
+    ".nockchain.common.v2.Spend.spend_kind.legacy",
+    ".nockchain.common.v2.Spend.spend_kind.witness",
+];
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-env-changed=PROTOC");
     println!("cargo:rerun-if-env-changed=PATH");
@@ -16,16 +22,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(feature = "native-tonic")]
     {
-        tonic_prost_build::configure()
+        let mut builder = tonic_prost_build::configure()
             .build_client(true)
             .build_server(true)
-            .build_transport(false)
-            .compile_protos(PROTO_FILES, &["proto"])?;
+            .build_transport(false);
+        for path in BOXED_PATHS {
+            builder = builder.boxed(path);
+        }
+        builder.compile_protos(PROTO_FILES, &["proto"])?;
     }
 
     #[cfg(not(feature = "native-tonic"))]
     {
-        prost_build::Config::new().compile_protos(PROTO_FILES, &["proto"])?;
+        let mut config = prost_build::Config::new();
+        for path in BOXED_PATHS {
+            config.boxed(path);
+        }
+        config.compile_protos(PROTO_FILES, &["proto"])?;
     }
 
     Ok(())

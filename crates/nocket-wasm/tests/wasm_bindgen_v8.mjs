@@ -91,8 +91,8 @@ assertThrowsJsonCode(() => new NocketWasm(3, 2), "quorum_exceeds_upstreams", "k 
   const res = JSON.parse(v3.pokeProofPack(1, packV3));
   assert.equal(res.tag, "verified");
   assert.equal(res.request_id, 1);
-  assert.equal(res.first_height, 147499);
-  assert.equal(res.last_height, 147499);
+  assert.equal(res.first_height, "147499");
+  assert.equal(res.last_height, "147499");
   assert.equal(res.tip.pow_kind, "zkpow");
   assert.equal(
     res.tip.block_id,
@@ -109,7 +109,7 @@ let work292;
   const w1 = new NocketWasm(1, 1);
   const r1 = JSON.parse(w1.pokeProofPack(1, pack291));
   assert.equal(r1.tag, "verified");
-  assert.equal(r1.tip.height, 206291);
+  assert.equal(r1.tip.height, "206291");
   assert.equal(r1.tip.pow_kind, "aipow");
   work291 = BigInt(r1.tip.accumulated_work_hex);
   w1.free();
@@ -117,7 +117,7 @@ let work292;
   const w2 = new NocketWasm(1, 1);
   const r2 = JSON.parse(w2.pokeProofPack(2, pack292));
   assert.equal(r2.tag, "verified");
-  assert.equal(r2.tip.height, 206292);
+  assert.equal(r2.tip.height, "206292");
   assert.equal(r2.tip.pow_kind, "zkpow");
   work292 = BigInt(r2.tip.accumulated_work_hex);
   w2.free();
@@ -128,9 +128,9 @@ const vane = new NocketWasm(1, 1);
 const mixedRes = JSON.parse(vane.pokeProofPack(10, pack3));
 assert.equal(mixedRes.tag, "verified");
 assert.equal(mixedRes.request_id, 10);
-assert.equal(mixedRes.first_height, 206291);
-assert.equal(mixedRes.last_height, 206293);
-assert.equal(mixedRes.tip.height, 206293);
+assert.equal(mixedRes.first_height, "206291");
+assert.equal(mixedRes.last_height, "206293");
+assert.equal(mixedRes.tip.height, "206293");
 assert.equal(
   mixedRes.tip.block_id,
   "62pkTGeAai3vL27vmER1DQF1w2JBNqneUrCnk7ddH1eN5XpsWDzhMz9"
@@ -219,8 +219,8 @@ vane.free();
   const planner = new NocketWasm(1, 1);
   const coldPlan = planner.planPack(20, pack3);
   const coldManifest = JSON.parse(coldPlan.manifestJson());
-  assert.equal(coldManifest.first_height, 206291);
-  assert.equal(coldManifest.last_height, 206293);
+  assert.equal(coldManifest.first_height, "206291");
+  assert.equal(coldManifest.last_height, "206293");
   assert.equal(coldManifest.verify_from_index, 0);
   assert.equal(coldManifest.entries.length, 3);
   assert.deepEqual(Buffer.from(coldPlan.entryPack(0)), Buffer.from(pack291));
@@ -233,7 +233,7 @@ vane.free();
   const incPlan = planner.planPack(22, pack3);
   const incManifest = JSON.parse(incPlan.manifestJson());
   assert.equal(incManifest.verify_from_index, 1);
-  assert.equal(incManifest.entries[1].height, 206292);
+  assert.equal(incManifest.entries[1].height, "206292");
   incPlan.free();
 
   // Disconnected pack fails closed in planPack with exact closed-tag event_rejected JSON.
@@ -273,7 +273,7 @@ vane.free();
     "header_conflict_with_verified_cache",
     "checkpoint_conflict",
   ]);
-  assert.equal(limits.checkpoint_error_codes.length, 42);
+  assert.equal(limits.checkpoint_error_codes.length, 44);
   assert.ok(limits.save_error_codes.includes("checkpoint_downgrade"));
   assert.ok(limits.save_error_codes.includes("checkpoint_mismatch"));
   assert.ok(limits.save_error_codes.includes("anchor_too_large"));
@@ -339,8 +339,8 @@ vane.free();
   assert.equal(scanRes.already_scanned, false);
 
   scanner.beginHitBlock(206292n, scanRes.hit_block_ids[0], 2, 2);
-  scanner.pushBlockDetailsFrame(0, rpcBlock292, false);
-  scanner.pushBlockDetailsFrame(1, rpcBlock292, false);
+  scanner.pushBlockDetailsFrame(0, rpcBlock292, "absent");
+  scanner.pushBlockDetailsFrame(1, rpcBlock292, "absent");
   const start = JSON.parse(scanner.finalizeBlockDetails());
   assert.deepEqual(start.tx_ids, []);
 
@@ -424,7 +424,7 @@ vane.free();
   });
   const okPackRes = JSON.parse(pinned.pokeProofPack(41, pack3));
   assert.equal(okPackRes.tag, "verified");
-  assert.equal(okPackRes.tip.height, 206293);
+  assert.equal(okPackRes.tip.height, "206293");
   const savedPinned = pinned.saveNks1();
   const reloadedPinned = NocketWasm.loadNks1WithCheckpoint(savedPinned, cp291Nkc1);
   assert.equal(reloadedPinned.checkpointJson(), pinned.checkpointJson());
@@ -453,8 +453,8 @@ vane.free();
   midPlan.free();
   const midRes = JSON.parse(midPinned.pokeProofPack(42, midSuffix));
   assert.equal(midRes.tag, "verified");
-  assert.equal(midRes.first_height, 206292);
-  assert.equal(midRes.last_height, 206293);
+  assert.equal(midRes.first_height, "206292");
+  assert.equal(midRes.last_height, "206293");
   assert.equal(midRes.tip.verified_header_count, 2);
   midPinned.free();
 
@@ -466,11 +466,11 @@ vane.free();
   warmPlan.free();
   const warmRes = JSON.parse(warmPinned.pokeProofPack(44, warmSuffix));
   assert.equal(warmRes.tag, "verified");
-  assert.equal(warmRes.first_height, 206292);
-  assert.equal(warmRes.last_height, 206293);
+  assert.equal(warmRes.first_height, "206292");
+  assert.equal(warmRes.last_height, "206293");
   assert.equal(warmRes.tip.verified_header_count, 3);
   const reloadedWarm = NocketWasm.loadNks1WithCheckpoint(warmPinned.saveNks1(), cp291Nkc1);
-  assert.equal(JSON.parse(reloadedWarm.verifiedTipJson()).height, 206293);
+  assert.equal(JSON.parse(reloadedWarm.verifiedTipJson()).height, "206293");
   assert.equal(reloadedWarm.verifiedHeaderCount(), 2);
   reloadedWarm.free();
   warmPinned.free();
@@ -541,13 +541,13 @@ vane.free();
     "page_not_finalized",
     "beginNextPage before finalizePage"
   );
-  balRound.pushFrame(0, balP1U0, false);
+  balRound.pushFrame(0, balP1U0, "absent");
   assertThrowsJsonCode(
     () => balRound.finalizePage(),
     "round_incomplete",
     "finalizePage before upstream 1 reports"
   );
-  balRound.pushFrame(1, balP1U1, false);
+  balRound.pushFrame(1, balP1U1, "absent");
   const p1 = JSON.parse(balRound.finalizePage());
   assert.equal(p1.height, "18446744073709551615");
   assert.equal(p1.block_id, walletMeta.block_id);
@@ -566,8 +566,8 @@ vane.free();
   });
 
   balRound.beginNextPage();
-  balRound.pushFrame(0, balP2, false);
-  balRound.pushFrame(1, balP2, false);
+  balRound.pushFrame(0, balP2, "absent");
+  balRound.pushFrame(1, balP2, "absent");
   const p2 = JSON.parse(balRound.finalizePage());
   assert.equal(p2.has_more, false);
   assert.deepEqual(p2.next_page_tokens, {});
@@ -583,8 +583,8 @@ vane.free();
 
   // 1-of-2 NocketBroadcastRound asserting quorum_met=false and operator_code="poke_failed".
   const bcast = new NocketBroadcastRound(2, 2);
-  bcast.pushFrame(0, sendAck, false);
-  bcast.pushFrame(1, sendPokeFailed, false);
+  bcast.pushFrame(0, sendAck, "absent");
+  bcast.pushFrame(1, sendPokeFailed, "absent");
   const bcastRes = JSON.parse(bcast.finalize());
   assert.deepEqual(bcastRes, {
     required_k: 2,
@@ -597,8 +597,8 @@ vane.free();
 
   // NocketTxAcceptedRound split -> propagation_skew.
   const accRound = new NocketTxAcceptedRound(2, 2);
-  accRound.pushFrame(0, txAccTrue, false);
-  accRound.pushFrame(1, txAccFalse, false);
+  accRound.pushFrame(0, txAccTrue, "absent");
+  accRound.pushFrame(1, txAccFalse, "absent");
   assertThrowsJsonCode(
     () => accRound.finalize(),
     "propagation_skew",

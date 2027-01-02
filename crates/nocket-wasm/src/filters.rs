@@ -17,8 +17,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use nocket_core::checkpoint::{
-    verify_filter_batch_for_checkpoint, Checkpoint, CheckpointError, CheckpointId,
-    FilterBatchBinding,
+    verify_block_details_against_checkpoint, verify_filter_batch_for_checkpoint, Checkpoint,
+    CheckpointError, CheckpointId, FilterBatchBinding,
 };
 use nocket_core::filter::{
     decode_filter_batch, verify_filter_header_chain, FilterError, FilterHeader, MAX_WATCHLIST_LEN,
@@ -36,7 +36,7 @@ use nocket_core::{Digest, Header};
 
 use crate::grpc_web::{
     frame_grpc_web_data, grpc_web_error_code, grpc_web_error_to_upstream_failure,
-    unwrap_grpc_web_unary as grpc_web_unwrap_unary, write_varint, GrpcWebError,
+    unwrap_grpc_web_unary as grpc_web_unwrap_unary, write_varint, GrpcWebError, HttpGrpcStatus,
     GRPC_WEB_ERROR_CODES,
 };
 use crate::vane::{
@@ -75,6 +75,9 @@ pub enum ScannerOwnError {
     NoPendingBatch,
     ScanContinuityMismatch,
     TipMismatch,
+    RoundIncomplete,
+    UnexpectedHitBlock,
+    UncommittedHitBlocks,
 }
 
 /// Closed fail-closed error enum for [`VaneFilterScanner`] and gRPC-Web request/response framing.
@@ -155,6 +158,9 @@ error_code_table!(SCANNER_OWN_ERROR_CODES, scanner_own_error_code, ScannerOwnErr
     ScannerOwnError::NoPendingBatch => "no_pending_batch",
     ScannerOwnError::ScanContinuityMismatch => "scan_continuity_mismatch",
     ScannerOwnError::TipMismatch => "tip_mismatch",
+    ScannerOwnError::RoundIncomplete => "round_incomplete",
+    ScannerOwnError::UnexpectedHitBlock => "unexpected_hit_block",
+    ScannerOwnError::UncommittedHitBlocks => "uncommitted_hit_blocks",
 });
 
 /// Derive the deduplicated catalog of every leaf code emitted by [`ScannerError::code`]
@@ -189,7 +195,12 @@ impl ScannerError {
     }
 }
 
-fn map_quorum_outcome<T>(outcome: QuorumOutcome<T>) -> Result<T, ScannerError> {
+fn resolve_quorum_outcome<T>(
+    outcome: QuorumOutcome<T>,
+    required_k: usize,
+    mismatch_field: &'static str,
+    mismatch_err: ScannerOwnError,
+) -> Result<T, ScannerError> {
     match outcome {
         QuorumOutcome::Quorum(qv) => Ok(qv.value),
         QuorumOutcome::Divergence(_) => Err(ScannerError::Own(ScannerOwnError::Divergence)),
@@ -197,7 +208,24 @@ fn map_quorum_outcome<T>(outcome: QuorumOutcome<T>) -> Result<T, ScannerError> {
         QuorumOutcome::PropagationSkew(_) => {
             Err(ScannerError::Own(ScannerOwnError::PropagationSkew))
         }
-        QuorumOutcome::QuorumNotMet(_) => Err(ScannerError::Own(ScannerOwnError::QuorumNotMet)),
+        QuorumOutcome::QuorumNotMet(qnm) => {
+            let mismatches = qnm
+                .failures
+                .iter()
+                .filter(|(_, f)| {
+                    matches!(
+                        f,
+                        UpstreamFailure::Mold(MoldError::InconsistentField(field))
+                            if *field == mismatch_field
+                    )
+                })
+                .count();
+            Err(ScannerError::Own(if mismatches >= required_k {
+                mismatch_err
+            } else {
+                ScannerOwnError::QuorumNotMet
+            }))
+        }
         QuorumOutcome::InvalidInput(_) => {
             Err(ScannerError::Own(ScannerOwnError::InvalidQuorumInput))
         }
@@ -239,13 +267,15 @@ pub fn encode_get_transaction_details_request(tx_id_b58: &str) -> Result<Vec<u8>
     frame_grpc_web_data(&outer).map_err(ScannerError::GrpcWeb)
 }
 
-/// Backwards-compatible `ScannerError` mold over [`crate::grpc_web::unwrap_grpc_web_unary`]
-/// preserving the public `nocket_wasm::unwrap_grpc_web_unary` Rust signature.
+const BLOCK_SELECTOR_MISMATCH_FIELD: &str = "block_details.selector";
+const TX_ID_MISMATCH_FIELD: &str = "tx_details.tx_id";
+
+/// `ScannerError` mold over [`crate::grpc_web::unwrap_grpc_web_unary`].
 pub fn unwrap_grpc_web_unary(
     raw_bytes: &[u8],
-    http_grpc_status_ok: bool,
+    http_grpc_status: HttpGrpcStatus,
 ) -> Result<&[u8], ScannerError> {
-    grpc_web_unwrap_unary(raw_bytes, http_grpc_status_ok).map_err(ScannerError::GrpcWeb)
+    grpc_web_unwrap_unary(raw_bytes, http_grpc_status).map_err(ScannerError::GrpcWeb)
 }
 
 fn parse_watch_first_name(raw: &str) -> Result<Digest, ScannerError> {
@@ -263,6 +293,7 @@ struct ScannedBatchCursor {
     tip_block_id: Digest,
     header_bound_count: u32,
     verified_checkpoint_id: Option<CheckpointId>,
+    scanned_under_checkpoint_id: Option<CheckpointId>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -287,6 +318,7 @@ struct PendingBatch {
     first_height: u64,
     rollback_floor: Option<u64>,
     cursor: ScannedBatchCursor,
+    remaining_hits: BTreeMap<u64, Digest>,
     round: Option<ActiveHitRound>,
 }
 
@@ -474,10 +506,15 @@ impl VaneFilterScanner {
         let verified_end = verify_filter_header_chain(prev, &filters, expected_end)
             .map_err(ScannerError::Filter)?;
 
+        let scanned_under_checkpoint_id = checkpoint.map(Checkpoint::checkpoint_id);
         let verified_checkpoint_id = if let Some(cp) = checkpoint {
             let binding = verify_filter_batch_for_checkpoint(cp, Some(prev), &filters)
                 .map_err(ScannerError::Checkpoint)?;
-            matches!(binding, FilterBatchBinding::Included { .. }).then(|| cp.checkpoint_id())
+            matches!(
+                binding,
+                FilterBatchBinding::Included { .. } | FilterBatchBinding::HeaderOnlyIncluded
+            )
+            .then(|| cp.checkpoint_id())
         } else {
             None
         };
@@ -505,6 +542,7 @@ impl VaneFilterScanner {
             tip_block_id,
             header_bound_count,
             verified_checkpoint_id,
+            scanned_under_checkpoint_id,
         };
 
         enum BatchReconcile {
@@ -522,13 +560,16 @@ impl VaneFilterScanner {
                     && existing.prev_filter_header == prev
                     && existing.end_filter_header == verified_end
                     && existing.tip_block_id == tip_block_id
-                    && existing.verified_checkpoint_id == verified_checkpoint_id =>
+                    && existing.verified_checkpoint_id == verified_checkpoint_id
+                    && existing.scanned_under_checkpoint_id == scanned_under_checkpoint_id =>
             {
                 BatchReconcile::AlreadyScanned
             }
             Some(existing)
                 if existing.last_height < expected_last_height
-                    && existing.prev_filter_header == prev =>
+                    && existing.prev_filter_header == prev
+                    && existing.verified_checkpoint_id == verified_checkpoint_id
+                    && existing.scanned_under_checkpoint_id == scanned_under_checkpoint_id =>
             {
                 let prefix_len = usize::try_from(existing.last_height - expected_first_height + 1)
                     .map_err(|_| ScannerError::Filter(FilterError::TooManyFilters))?;
@@ -557,22 +598,18 @@ impl VaneFilterScanner {
         let mut hit_block_ids: Vec<Digest> = Vec::new();
         let already_scanned;
 
-        match action {
+        let (scan_slice, rollback_floor) = match action {
             BatchReconcile::AlreadyScanned => {
                 already_scanned = true;
-                self.phase = ScannerPhase::Pending(Box::new(PendingBatch {
-                    first_height: expected_first_height,
-                    rollback_floor: None,
-                    cursor: new_cursor,
-                    round: None,
-                }));
+                (&[][..], None)
             }
             BatchReconcile::ExtendPrefix {
                 prefix_len,
                 prefix_last_height,
             } => {
                 already_scanned = false;
-                if let Some(after_prefix) = prefix_last_height.checked_add(1) {
+                let floor = prefix_last_height.checked_add(1);
+                if let Some(after_prefix) = floor {
                     let _ = self.ledger.rollback_from(after_prefix);
                 }
                 if let Some(after_key) = expected_first_height.checked_add(1) {
@@ -584,20 +621,7 @@ impl VaneFilterScanner {
                 {
                     self.last_finalized_tip = None;
                 }
-                for f in &filters[prefix_len..] {
-                    if f.matches_any(&self.watchlist)
-                        .map_err(ScannerError::Filter)?
-                    {
-                        hit_heights.push(f.height());
-                        hit_block_ids.push(f.block_id());
-                    }
-                }
-                self.phase = ScannerPhase::Pending(Box::new(PendingBatch {
-                    first_height: expected_first_height,
-                    rollback_floor: prefix_last_height.checked_add(1),
-                    cursor: new_cursor,
-                    round: None,
-                }));
+                (&filters[prefix_len..], floor)
             }
             BatchReconcile::FullScan => {
                 already_scanned = false;
@@ -609,22 +633,27 @@ impl VaneFilterScanner {
                 {
                     self.last_finalized_tip = None;
                 }
-                for f in &filters {
-                    if f.matches_any(&self.watchlist)
-                        .map_err(ScannerError::Filter)?
-                    {
-                        hit_heights.push(f.height());
-                        hit_block_ids.push(f.block_id());
-                    }
-                }
-                self.phase = ScannerPhase::Pending(Box::new(PendingBatch {
-                    first_height: expected_first_height,
-                    rollback_floor: Some(expected_first_height),
-                    cursor: new_cursor,
-                    round: None,
-                }));
+                (&filters[..], Some(expected_first_height))
+            }
+        };
+
+        let mut remaining_hits = BTreeMap::new();
+        for f in scan_slice {
+            if f.matches_any(&self.watchlist)
+                .map_err(ScannerError::Filter)?
+            {
+                hit_heights.push(f.height());
+                hit_block_ids.push(f.block_id());
+                remaining_hits.insert(f.height(), f.block_id());
             }
         }
+        self.phase = ScannerPhase::Pending(Box::new(PendingBatch {
+            first_height: expected_first_height,
+            rollback_floor,
+            cursor: new_cursor,
+            remaining_hits,
+            round: None,
+        }));
 
         let mut hit_heights_json = String::from("[");
         for (idx, h) in hit_heights.iter().enumerate() {
@@ -663,6 +692,9 @@ impl VaneFilterScanner {
             ScannerPhase::Pending(pending) => {
                 if pending.first_height != first_height {
                     return Err(ScannerError::Own(ScannerOwnError::NoPendingBatch));
+                }
+                if !pending.remaining_hits.is_empty() {
+                    return Err(ScannerError::Own(ScannerOwnError::UncommittedHitBlocks));
                 }
                 pending.cursor
             }
@@ -713,32 +745,30 @@ impl VaneFilterScanner {
         let tip_filter_header =
             FilterHeader::from_hex(tip_filter_header_hex).map_err(ScannerError::Filter)?;
 
-        let required_fa_checkpoint = match checkpoint {
+        let required_checkpoint = match checkpoint {
             Some(cp) => {
                 cp.verify_proof().map_err(ScannerError::Checkpoint)?;
-                match cp.anchor().filter_anchor() {
-                    Some(fa) => {
-                        if first_height != fa.first_height() {
-                            return Err(ScannerError::Checkpoint(
-                                CheckpointError::FilterAnchorFirstHeightMismatch {
-                                    anchor_first_height: fa.first_height(),
-                                    batch_first_height: first_height,
-                                },
-                            ));
-                        }
-                        if tip_height < cp.anchor().height() {
-                            return Err(ScannerError::Checkpoint(
-                                CheckpointError::DiscontinuousFilterRange {
-                                    checkpoint_height: cp.anchor().height(),
-                                    first_height,
-                                    last_height: tip_height,
-                                },
-                            ));
-                        }
-                        Some((cp.anchor().height(), cp.checkpoint_id()))
+                let cp_h = cp.anchor().height();
+                if let Some(fa) = cp.anchor().filter_anchor() {
+                    if first_height != fa.first_height() {
+                        return Err(ScannerError::Checkpoint(
+                            CheckpointError::FilterAnchorFirstHeightMismatch {
+                                anchor_first_height: fa.first_height(),
+                                batch_first_height: first_height,
+                            },
+                        ));
                     }
-                    None => None,
                 }
+                if first_height > cp_h || tip_height < cp_h {
+                    return Err(ScannerError::Checkpoint(
+                        CheckpointError::DiscontinuousFilterRange {
+                            checkpoint_height: cp_h,
+                            first_height,
+                            last_height: tip_height,
+                        },
+                    ));
+                }
+                Some((cp_h, cp.anchor().parent(), cp.checkpoint_id()))
             }
             None => None,
         };
@@ -763,7 +793,7 @@ impl VaneFilterScanner {
         let mut expected_next_first = first_height;
         let mut expected_prev_header = FilterHeader::GENESIS_PREV;
         let mut final_cursor: Option<ScannedBatchCursor> = None;
-        let mut checkpoint_anchor_verified = required_fa_checkpoint.is_none();
+        let mut checkpoint_anchor_verified = required_checkpoint.is_none();
 
         for (&batch_first, &cursor) in self.committed_batches.range(first_height..=tip_height) {
             if batch_first != expected_next_first
@@ -771,12 +801,33 @@ impl VaneFilterScanner {
             {
                 return Err(ScannerError::Own(ScannerOwnError::ScanContinuityMismatch));
             }
-            if let Some((cp_h, cp_id)) = required_fa_checkpoint {
+            if let Some((cp_h, cp_parent, cp_id)) = required_checkpoint {
                 if batch_first <= cp_h
                     && cp_h <= cursor.last_height
                     && cursor.verified_checkpoint_id == Some(cp_id)
                 {
                     checkpoint_anchor_verified = true;
+                }
+                if cp_h.checked_sub(1) == Some(cursor.last_height)
+                    && cursor.tip_block_id != cp_parent
+                {
+                    return Err(ScannerError::Checkpoint(
+                        CheckpointError::FilterBlockIdMismatch { height: cp_h - 1 },
+                    ));
+                }
+                let adj_lo = cp_h.saturating_sub(1);
+                let adj_hi = cp_h.saturating_add(1);
+                if batch_first <= adj_hi
+                    && cursor.last_height >= adj_lo
+                    && cursor.scanned_under_checkpoint_id != Some(cp_id)
+                {
+                    return Err(ScannerError::Checkpoint(
+                        CheckpointError::DiscontinuousFilterRange {
+                            checkpoint_height: cp_h,
+                            first_height,
+                            last_height: tip_height,
+                        },
+                    ));
                 }
             }
             expected_prev_header = cursor.end_filter_header;
@@ -799,7 +850,7 @@ impl VaneFilterScanner {
         {
             return Err(ScannerError::Own(ScannerOwnError::TipMismatch));
         }
-        if let Some((cp_h, _)) = required_fa_checkpoint {
+        if let Some((cp_h, _, _)) = required_checkpoint {
             if !checkpoint_anchor_verified {
                 return Err(ScannerError::Checkpoint(
                     CheckpointError::DiscontinuousFilterRange {
@@ -861,6 +912,11 @@ impl VaneFilterScanner {
         if self.ledger.has_block(height, expected_block_id) {
             return Err(ScannerError::Ledger(LedgerError::AlreadyApplied { height }));
         }
+        if let ScannerPhase::Pending(pending) = &self.phase {
+            if pending.remaining_hits.get(&height) != Some(&expected_block_id) {
+                return Err(ScannerError::Own(ScannerOwnError::UnexpectedHitBlock));
+            }
+        }
         if self.ledger.applied_block_count() >= MAX_APPLIED_HIT_BLOCKS {
             return Err(ScannerError::Ledger(LedgerError::TooManyAppliedBlocks));
         }
@@ -901,15 +957,27 @@ impl VaneFilterScanner {
         &mut self,
         upstream_id: u16,
         grpc_web_bytes: &[u8],
-        http_grpc_status_ok: bool,
+        http_grpc_status: HttpGrpcStatus,
     ) -> Result<(), ScannerError> {
         let round = self.active_round_mut()?;
         let upstream = UpstreamId(upstream_id);
         Self::validate_block_reply_slot(round, upstream)?;
 
-        let outcome = match grpc_web_unwrap_unary(grpc_web_bytes, http_grpc_status_ok) {
+        let expected_height = round.expected_height;
+        let expected_block_id = round.expected_block_id;
+        let outcome = match grpc_web_unwrap_unary(grpc_web_bytes, http_grpc_status) {
             Ok(proto_bytes) => match decode_rpc_reply(RpcKind::GetBlockDetails, proto_bytes) {
-                Ok(RpcReply::BlockDetails(Ok(reply))) => Ok(reply),
+                Ok(RpcReply::BlockDetails(Ok(reply))) => {
+                    if reply.details.height != expected_height
+                        || reply.details.block_id != expected_block_id
+                    {
+                        Err(UpstreamFailure::Mold(MoldError::InconsistentField(
+                            BLOCK_SELECTOR_MISMATCH_FIELD,
+                        )))
+                    } else {
+                        Ok(reply)
+                    }
+                }
                 Ok(RpcReply::BlockDetails(Err(op_err))) => Err(UpstreamFailure::Rpc(op_err)),
                 Ok(_) => Err(UpstreamFailure::Mold(MoldError::WireDecode)),
                 Err(mold_err) => Err(UpstreamFailure::Mold(mold_err)),
@@ -950,20 +1018,23 @@ impl VaneFilterScanner {
                 ScannerOwnError::BlockDetailsAlreadyFinalized,
             ));
         }
-
-        let details =
-            match map_quorum_outcome(quorum_block_details(&round.block_replies, &round.policy)) {
-                Ok(d) => d,
-                Err(err) => {
-                    self.clear_active_round();
-                    return Err(err);
-                }
-            };
-
-        if details.height != round.expected_height || details.block_id != round.expected_block_id {
-            self.clear_active_round();
-            return Err(ScannerError::Own(ScannerOwnError::ExpectedBlockMismatch));
+        if round.block_replies.len() != round.policy.n() {
+            return Err(ScannerError::Own(ScannerOwnError::RoundIncomplete));
         }
+
+        let required_k = round.policy.k();
+        let details = match resolve_quorum_outcome(
+            quorum_block_details(&round.block_replies, &round.policy),
+            required_k,
+            BLOCK_SELECTOR_MISMATCH_FIELD,
+            ScannerOwnError::ExpectedBlockMismatch,
+        ) {
+            Ok(d) => d,
+            Err(err) => {
+                self.clear_active_round();
+                return Err(err);
+            }
+        };
 
         let mut tx_ids_json = String::from("[");
         for (idx, tx_id) in details.tx_ids.iter().enumerate() {
@@ -992,15 +1063,15 @@ impl VaneFilterScanner {
         round: &ActiveHitRound,
         tx_index: u32,
         upstream: UpstreamId,
-    ) -> Result<usize, ScannerError> {
+    ) -> Result<(usize, Digest), ScannerError> {
         let Some(details) = round.finalized_block.as_ref() else {
             return Err(ScannerError::Own(ScannerOwnError::BlockDetailsNotFinalized));
         };
         let idx = usize::try_from(tx_index)
             .map_err(|_| ScannerError::Own(ScannerOwnError::InvalidTxIndex))?;
-        if idx >= details.tx_ids.len() {
+        let Some(&expected_tx_id) = details.tx_ids.get(idx) else {
             return Err(ScannerError::Own(ScannerOwnError::InvalidTxIndex));
-        }
+        };
         if round.confirmed_txs[idx].is_some() {
             return Err(ScannerError::Own(ScannerOwnError::TxAlreadyFinalized));
         }
@@ -1016,7 +1087,7 @@ impl VaneFilterScanner {
                 ScannerOwnError::TooManyConcurrentTxRounds,
             ));
         }
-        Ok(idx)
+        Ok((idx, expected_tx_id))
     }
 
     pub fn push_tx_details_frame(
@@ -1024,15 +1095,22 @@ impl VaneFilterScanner {
         tx_index: u32,
         upstream_id: u16,
         grpc_web_bytes: &[u8],
-        http_grpc_status_ok: bool,
+        http_grpc_status: HttpGrpcStatus,
     ) -> Result<(), ScannerError> {
         let round = self.active_round_mut()?;
         let upstream = UpstreamId(upstream_id);
-        let idx = Self::validate_tx_reply_slot(round, tx_index, upstream)?;
+        let (idx, expected_tx_id) = Self::validate_tx_reply_slot(round, tx_index, upstream)?;
 
-        let outcome = match grpc_web_unwrap_unary(grpc_web_bytes, http_grpc_status_ok) {
+        let outcome = match grpc_web_unwrap_unary(grpc_web_bytes, http_grpc_status) {
             Ok(proto_bytes) => {
                 match decode_rpc_reply(RpcKind::GetTransactionDetails, proto_bytes) {
+                    Ok(RpcReply::TransactionDetails(Ok(TxLookup::Confirmed(tx))))
+                        if tx.tx_id != expected_tx_id =>
+                    {
+                        Err(UpstreamFailure::Mold(MoldError::InconsistentField(
+                            TX_ID_MISMATCH_FIELD,
+                        )))
+                    }
                     Ok(RpcReply::TransactionDetails(Ok(lookup))) => Ok(lookup),
                     Ok(RpcReply::TransactionDetails(Err(op_err))) => {
                         Err(UpstreamFailure::Rpc(op_err))
@@ -1060,7 +1138,7 @@ impl VaneFilterScanner {
     ) -> Result<(), ScannerError> {
         let round = self.active_round_mut()?;
         let upstream = UpstreamId(upstream_id);
-        let idx = Self::validate_tx_reply_slot(round, tx_index, upstream)?;
+        let (idx, _) = Self::validate_tx_reply_slot(round, tx_index, upstream)?;
         let failure = if is_timeout {
             UpstreamFailure::Timeout
         } else {
@@ -1090,12 +1168,18 @@ impl VaneFilterScanner {
         if round.confirmed_txs[idx].is_some() {
             return Err(ScannerError::Own(ScannerOwnError::TxAlreadyFinalized));
         }
-        let Some(replies) = round.pending_tx_replies.remove(&idx) else {
-            self.clear_active_round();
-            return Err(ScannerError::Own(ScannerOwnError::QuorumNotMet));
-        };
+        if round.pending_tx_replies.get(&idx).map_or(0, Vec::len) != round.policy.n() {
+            return Err(ScannerError::Own(ScannerOwnError::RoundIncomplete));
+        }
+        let replies = round.pending_tx_replies.remove(&idx).unwrap_or_default();
 
-        let lookup = match map_quorum_outcome(quorum_tx_details(&replies, &round.policy)) {
+        let required_k = round.policy.k();
+        let lookup = match resolve_quorum_outcome(
+            quorum_tx_details(&replies, &round.policy),
+            required_k,
+            TX_ID_MISMATCH_FIELD,
+            ScannerOwnError::ExpectedTxMismatch,
+        ) {
             Ok(v) => v,
             Err(err) => {
                 self.clear_active_round();
@@ -1109,10 +1193,6 @@ impl VaneFilterScanner {
                 return Err(ScannerError::Own(ScannerOwnError::PendingTransaction));
             }
         };
-        if tx.tx_id != details.tx_ids[idx] {
-            self.clear_active_round();
-            return Err(ScannerError::Own(ScannerOwnError::ExpectedTxMismatch));
-        }
         if tx.height != details.height
             || tx.block_id != details.block_id
             || tx.parent != details.parent
@@ -1125,13 +1205,17 @@ impl VaneFilterScanner {
         Ok(())
     }
 
-    pub fn commit_hit_block<'a, F>(&mut self, header_at: F) -> Result<String, ScannerError>
+    pub fn commit_hit_block<'a, F>(
+        &mut self,
+        checkpoint: Option<&Checkpoint>,
+        header_at: F,
+    ) -> Result<String, ScannerError>
     where
         F: Fn(u64) -> Option<&'a Header>,
     {
-        let round = match &mut self.phase {
+        let (expected_cp_id, round) = match &mut self.phase {
             ScannerPhase::Pending(pending) => match pending.round.take() {
-                Some(r) => r,
+                Some(r) => (pending.cursor.scanned_under_checkpoint_id, r),
                 None => return Err(ScannerError::Own(ScannerOwnError::NoActiveHitRound)),
             },
             ScannerPhase::Idle => return Err(ScannerError::Own(ScannerOwnError::NoActiveHitRound)),
@@ -1147,11 +1231,37 @@ impl VaneFilterScanner {
             }
         }
 
+        if let Some(expected_id) = expected_cp_id {
+            let Some(cp) = checkpoint else {
+                return Err(ScannerError::Checkpoint(
+                    CheckpointError::HitBlockMismatch {
+                        height: details.height,
+                    },
+                ));
+            };
+            if cp.checkpoint_id() != expected_id {
+                return Err(ScannerError::Checkpoint(
+                    CheckpointError::HitBlockMismatch {
+                        height: details.height,
+                    },
+                ));
+            }
+            verify_block_details_against_checkpoint(cp, &details)
+                .map_err(ScannerError::Checkpoint)?;
+        } else if let Some(cp) = checkpoint {
+            verify_block_details_against_checkpoint(cp, &details)
+                .map_err(ScannerError::Checkpoint)?;
+        }
+
         let verified_header = header_at(details.height);
         let delta = self
             .ledger
             .apply_hit_block(&details, &txs, verified_header)
             .map_err(ScannerError::Ledger)?;
+
+        if let ScannerPhase::Pending(pending) = &mut self.phase {
+            pending.remaining_hits.remove(&details.height);
+        }
 
         let touched_count = u32::try_from(delta.entries.len()).unwrap_or(u32::MAX);
         let applied_block_count = self.applied_block_count();
@@ -1244,1360 +1354,5 @@ impl VaneFilterScanner {
 }
 
 #[cfg(test)]
-mod tests {
-    use nocket_core::filter::{
-        compute_filter_header_chain, encode_filter_batch, BlockFilter, FilterHeader,
-    };
-    use nocket_core::reducer::pack_verified_pages;
-
-    use crate::vane::NocketVane;
-
-    use super::*;
-
-    const MAINNET_206291_AIPOW: &[u8] =
-        include_bytes!("../../nocket-pow/tests/fixtures/mainnet_aipow_206291.jam");
-    const MAINNET_206292_ZKPOW: &[u8] =
-        include_bytes!("../../nocket-pow/tests/fixtures/mainnet_zkpow_206292.jam");
-
-    const FUND_FIRST_NAME_B58: &str = "8TvVfU7sbFoY8qV53ffUdBag7Kcqw8LXjsnYgY71nQ1biWE6giRYzkn";
-    const PROTOCOL_FUND_PKH_B58: &str = "9EhcJiGhAPcWLYrR9DL4ZPjU2Z9XT6FT2ZFkEEwmSQv7ES2TMC7p6Up";
-    const MINER_PKH_B58: &str = "8VcYwRR5uzvBpYSDYqmek2jTLUhHckjVQ1vZ5EbWjPg7d8gNavecgoF";
-
-    fn ok<T, E: core::fmt::Debug>(res: Result<T, E>, ctx: &str) -> T {
-        match res {
-            Ok(v) => v,
-            Err(e) => panic!("{ctx}: {e:?}"),
-        }
-    }
-
-    fn test_digest(seed: u64) -> Digest {
-        ok(
-            Digest::from_belts([seed + 1, seed + 2, seed + 3, seed + 4, seed + 5]),
-            "test digest",
-        )
-    }
-
-    fn pb_varint(out: &mut Vec<u8>, field_num: u32, val: u64) {
-        let tag = u64::from(field_num) << 3;
-        write_varint(out, tag);
-        write_varint(out, val);
-    }
-
-    fn pb_bytes(out: &mut Vec<u8>, field_num: u32, data: &[u8]) {
-        let tag = (u64::from(field_num) << 3) | 2;
-        write_varint(out, tag);
-        write_varint(out, data.len() as u64);
-        out.extend_from_slice(data);
-    }
-
-    fn pb_str(out: &mut Vec<u8>, field_num: u32, s: &str) {
-        pb_bytes(out, field_num, s.as_bytes());
-    }
-
-    fn pb_belt(val: u64) -> Vec<u8> {
-        let mut out = Vec::new();
-        pb_varint(&mut out, 1, val);
-        out
-    }
-
-    fn pb_hash(d: Digest) -> Vec<u8> {
-        let mut out = Vec::new();
-        for (i, b) in d.belts().iter().enumerate() {
-            pb_bytes(&mut out, (i as u32) + 1, &pb_belt(*b));
-        }
-        out
-    }
-
-    fn pb_base58_hash(d: Digest) -> Vec<u8> {
-        let mut out = Vec::new();
-        pb_str(&mut out, 1, &d.to_base58());
-        out
-    }
-
-    fn pb_nicks(amount: u64) -> Vec<u8> {
-        let mut out = Vec::new();
-        pb_varint(&mut out, 1, amount);
-        out
-    }
-
-    fn pb_bignum_le(raw_le: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        pb_bytes(&mut out, 2, raw_le);
-        out
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn pb_block_details_response(
-        block_id: Digest,
-        height: u64,
-        parent: Digest,
-        timestamp: u64,
-        epoch_counter: u64,
-        target_le: &[u8],
-        work_le: &[u8],
-        tx_ids: &[Digest],
-        coinbase_v1: &[(Digest, u64)],
-        msg_raw: &[u8],
-        version: u32,
-    ) -> Vec<u8> {
-        let mut pow = Vec::new();
-        pb_varint(&mut pow, 1, 1); // present = true
-
-        let mut cb_v1 = Vec::new();
-        for (lock_hash, amount) in coinbase_v1 {
-            let mut entry = Vec::new();
-            pb_bytes(&mut entry, 1, &pb_base58_hash(*lock_hash));
-            pb_bytes(&mut entry, 2, &pb_nicks(*amount));
-            pb_bytes(&mut cb_v1, 1, &entry);
-        }
-        let mut cb = Vec::new();
-        pb_bytes(&mut cb, 2, &cb_v1);
-
-        let mut page_msg = Vec::new();
-        if !msg_raw.is_empty() {
-            pb_bytes(&mut page_msg, 1, msg_raw);
-        }
-
-        let mut details = Vec::new();
-        pb_bytes(&mut details, 1, &pb_hash(block_id));
-        pb_varint(&mut details, 2, height);
-        pb_bytes(&mut details, 3, &pb_hash(parent));
-        pb_bytes(&mut details, 4, &pow);
-        pb_varint(&mut details, 5, timestamp);
-        pb_varint(&mut details, 6, epoch_counter);
-        pb_bytes(&mut details, 7, &pb_bignum_le(target_le));
-        pb_bytes(&mut details, 8, &pb_bignum_le(work_le));
-        for tx_id in tx_ids {
-            pb_bytes(&mut details, 9, &pb_base58_hash(*tx_id));
-        }
-        pb_bytes(&mut details, 10, &cb);
-        pb_bytes(&mut details, 11, &page_msg);
-        pb_varint(&mut details, 12, tx_ids.len() as u64);
-        pb_varint(&mut details, 13, 1); // has_pow = true
-        pb_varint(&mut details, 14, u64::from(version));
-
-        let mut resp = Vec::new();
-        pb_bytes(&mut resp, 1, &details);
-        resp
-    }
-
-    fn pb_tx_details_v1_response(
-        tx_id: Digest,
-        block_id: Digest,
-        parent: Digest,
-        height: u64,
-        inputs: &[Digest],
-        outputs: &[(Digest, u64)],
-    ) -> Vec<u8> {
-        let total_output: u64 = outputs.iter().map(|(_, amt)| *amt).sum();
-        let mut tx = Vec::new();
-        pb_str(&mut tx, 1, &tx_id.to_base58());
-        pb_bytes(&mut tx, 2, &pb_hash(block_id));
-        pb_varint(&mut tx, 3, height);
-        pb_varint(&mut tx, 4, 1_700_000_000);
-        pb_varint(&mut tx, 5, 1); // version = 1
-        pb_varint(&mut tx, 6, 256); // size_bytes
-        pb_bytes(&mut tx, 8, &pb_nicks(total_output));
-        pb_bytes(&mut tx, 9, &pb_nicks(0));
-        for inp in inputs {
-            let mut pb_in = Vec::new();
-            pb_str(&mut pb_in, 1, &inp.to_base58());
-            pb_bytes(&mut tx, 10, &pb_in);
-        }
-        for (target, amount) in outputs {
-            let mut pb_out = Vec::new();
-            pb_str(&mut pb_out, 1, &target.to_base58());
-            pb_bytes(&mut pb_out, 2, &pb_nicks(*amount));
-            pb_str(&mut pb_out, 3, "pkh");
-            pb_bytes(&mut tx, 11, &pb_out);
-        }
-        pb_bytes(&mut tx, 12, &pb_hash(parent));
-
-        let mut resp = Vec::new();
-        pb_bytes(&mut resp, 1, &tx);
-        resp
-    }
-
-    fn pb_tx_pending_response() -> Vec<u8> {
-        let mut resp = Vec::new();
-        pb_bytes(&mut resp, 2, &[]);
-        resp
-    }
-
-    fn grpc_web_frame(proto: &[u8], trailers: Option<&str>) -> Vec<u8> {
-        let mut out = Vec::with_capacity(5 + proto.len() + 32);
-        out.push(0x00);
-        out.extend_from_slice(&(proto.len() as u32).to_be_bytes());
-        out.extend_from_slice(proto);
-        if let Some(t) = trailers {
-            out.push(0x80);
-            out.extend_from_slice(&(t.len() as u32).to_be_bytes());
-            out.extend_from_slice(t.as_bytes());
-        }
-        out
-    }
-
-    #[test]
-    fn request_encoders_are_byte_exact_and_fail_closed() {
-        // Height 0 MUST still emit field 1 (`0x08 0x00`) because `height` is inside `oneof selector`.
-        assert_eq!(
-            encode_get_block_details_request(0),
-            vec![0x00, 0x00, 0x00, 0x00, 0x02, 0x08, 0x00]
-        );
-        let d = ok(Digest::from_base58(FUND_FIRST_NAME_B58), "fund digest");
-        let tx_req = ok(
-            encode_get_transaction_details_request(FUND_FIRST_NAME_B58),
-            "encode tx req",
-        );
-        assert_eq!(tx_req[0], 0x00);
-        let expected_inner = pb_base58_hash(d);
-        let mut expected_proto = Vec::new();
-        pb_bytes(&mut expected_proto, 1, &expected_inner);
-        assert_eq!(&tx_req[5..], expected_proto.as_slice());
-
-        assert_eq!(
-            encode_get_transaction_details_request("not-valid-base58!"),
-            Err(ScannerError::Own(ScannerOwnError::InvalidBase58Digest))
-        );
-    }
-
-    #[test]
-    fn fresh_status_and_watchlist_validation_are_fail_closed() {
-        let mut scanner = VaneFilterScanner::new();
-        assert_eq!(
-            scanner.status_json(),
-            "{\"first_height\":null,\"tip_height\":null,\"tip_block_id\":null,\"tip_filter_header\":null,\"header_bound_count\":0,\"applied_block_count\":0,\"watchlist\":[],\"balances\":[]}"
-        );
-
-        // Real SchnorrPubkey base58 MUST be rejected as `unsupported_legacy_pubkey`.
-        let legacy_pk = ok(
-            SchnorrPubkey::from_belts([1, 2, 3, 4, 5, 6], [7, 8, 9, 10, 11, 12]),
-            "schnorr pubkey",
-        );
-        let legacy_b58 = legacy_pk.to_base58();
-        assert_eq!(
-            scanner.add_watch_first_name(&legacy_b58),
-            Err(ScannerError::Ledger(LedgerError::UnsupportedLegacyPubkey))
-        );
-        assert_eq!(
-            scanner.add_watch_first_name("0OIl-invalid"),
-            Err(ScannerError::Own(ScannerOwnError::InvalidBase58Digest))
-        );
-        assert_eq!(scanner.watchlist_json(), "[]");
-
-        // Valid Digest accepted & idempotent.
-        let wl = ok(scanner.add_watch_first_name(FUND_FIRST_NAME_B58), "add");
-        assert_eq!(wl, format!("[\"{FUND_FIRST_NAME_B58}\"]"));
-        let wl2 = ok(scanner.add_watch_first_name(FUND_FIRST_NAME_B58), "idemp");
-        assert_eq!(wl2, wl);
-
-        // setWatchlist is atomic: if one entry is bad, existing watchlist is untouched.
-        assert_eq!(
-            scanner.set_watchlist(&[test_digest(10).to_base58(), legacy_b58,]),
-            Err(ScannerError::Ledger(LedgerError::UnsupportedLegacyPubkey))
-        );
-        assert_eq!(scanner.watchlist_json(), wl);
-
-        // MAX_WATCHLIST_LEN cap enforced.
-        let mut too_many = Vec::with_capacity(MAX_WATCHLIST_LEN + 1);
-        for i in 0..=MAX_WATCHLIST_LEN {
-            too_many.push(test_digest(1000 + i as u64).to_base58());
-        }
-        assert_eq!(
-            scanner.set_watchlist(&too_many),
-            Err(ScannerError::Ledger(LedgerError::WatchlistTooLarge))
-        );
-        assert_eq!(scanner.watchlist_json(), wl);
-    }
-
-    #[test]
-    fn grpc_web_unwrapper_enforces_strict_framing_and_trailers() {
-        let payload = b"hello-proto";
-        let ok_frame = grpc_web_frame(payload, Some("grpc-status: 0\r\n"));
-        assert_eq!(unwrap_grpc_web_unary(&ok_frame, false), Ok(&payload[..]));
-
-        // Header-only status=0 without trailers frame allowed iff http_grpc_status_ok == true.
-        let no_trailers = grpc_web_frame(payload, None);
-        assert_eq!(unwrap_grpc_web_unary(&no_trailers, true), Ok(&payload[..]));
-        assert_eq!(
-            unwrap_grpc_web_unary(&no_trailers, false),
-            Err(ScannerError::GrpcWeb(GrpcWebError::MissingStatus))
-        );
-
-        // Compressed bit (0x01 or 0x81) refused.
-        let mut comp = ok_frame.clone();
-        comp[0] = 0x01;
-        assert_eq!(
-            unwrap_grpc_web_unary(&comp, true),
-            Err(ScannerError::GrpcWeb(GrpcWebError::UnsupportedCompression))
-        );
-
-        // Non-zero grpc-status refused.
-        let err_status = grpc_web_frame(payload, Some("grpc-status: 13\r\ngrpc-message: boom\r\n"));
-        assert_eq!(
-            unwrap_grpc_web_unary(&err_status, true),
-            Err(ScannerError::GrpcWeb(GrpcWebError::ErrorStatus))
-        );
-
-        // Bare \r, control char, missing `:`, duplicate grpc-status, embedded blank line all refused.
-        for bad_trailer in [
-            "grpc-status: 0\rx-foo: 1\n",
-            "grpc-status: 0\r\nx-bad: \x07\r\n",
-            "grpc-status 0\r\n",
-            "grpc-status: 0\r\ngrpc-status: 0\r\n",
-            "grpc-status: 0\r\n\r\nx-after-blank: 1\r\n",
-        ] {
-            let f = grpc_web_frame(payload, Some(bad_trailer));
-            assert_eq!(
-                unwrap_grpc_web_unary(&f, true),
-                Err(ScannerError::GrpcWeb(GrpcWebError::MalformedFrame)),
-                "expected malformed frame for trailer {bad_trailer:?}"
-            );
-        }
-
-        // Truncated & trailing bytes refused.
-        let mut trunc = ok_frame.clone();
-        trunc.pop();
-        assert_eq!(
-            unwrap_grpc_web_unary(&trunc, true),
-            Err(ScannerError::GrpcWeb(GrpcWebError::MalformedFrame))
-        );
-        let mut trailing = ok_frame;
-        trailing.push(0x00);
-        assert_eq!(
-            unwrap_grpc_web_unary(&trailing, true),
-            Err(ScannerError::GrpcWeb(GrpcWebError::MalformedFrame))
-        );
-    }
-
-    #[test]
-    fn mainnet_206291_206292_header_bound_scan_ledger_and_tamper_refusal() {
-        let pack = ok(
-            pack_verified_pages(&[MAINNET_206291_AIPOW, MAINNET_206292_ZKPOW]),
-            "pack 291..=292",
-        );
-        let mut vane = ok(NocketVane::new(1, 1), "vane");
-        let poke = vane.poke_proof_pack(1, pack.bytes);
-        assert!(poke.starts_with("{\"tag\":\"verified\""));
-
-        let h291 = ok(vane.verified_header(206_291).ok_or("missing 291"), "h291").clone();
-        let h292 = ok(vane.verified_header(206_292).ok_or("missing 292"), "h292").clone();
-        let fund_fn = ok(Digest::from_base58(FUND_FIRST_NAME_B58), "fund fn");
-        let fund_pkh = ok(Digest::from_base58(PROTOCOL_FUND_PKH_B58), "fund pkh");
-        let miner_pkh = ok(Digest::from_base58(MINER_PKH_B58), "miner pkh");
-
-        let f291 = ok(BlockFilter::encode(206_291, h291.block_id(), &[]), "f291");
-        let f292 = ok(
-            BlockFilter::encode(206_292, h292.block_id(), &[Identity::FirstName(fund_fn)]),
-            "f292",
-        );
-        let filters = vec![f291.clone(), f292];
-        let batch_bytes = ok(encode_filter_batch(&filters), "encode batch");
-        let chain = ok(
-            compute_filter_header_chain(FilterHeader::GENESIS_PREV, &filters),
-            "chain",
-        );
-        let end_hex = chain.to_hex();
-        let genesis_hex = FilterHeader::GENESIS_PREV.to_hex();
-
-        let mut scanner = VaneFilterScanner::new();
-        ok(scanner.add_watch_first_name(FUND_FIRST_NAME_B58), "watch");
-
-        // Tampered block_id at #206,292 fails closed against PoW-verified header.
-        let fake_f292 = ok(
-            BlockFilter::encode(206_292, test_digest(999), &[Identity::FirstName(fund_fn)]),
-            "fake f292",
-        );
-        let bad_filters = vec![f291, fake_f292];
-        let bad_batch = ok(encode_filter_batch(&bad_filters), "encode bad batch");
-        let bad_chain = ok(
-            compute_filter_header_chain(FilterHeader::GENESIS_PREV, &bad_filters),
-            "bad chain",
-        );
-        assert!(matches!(
-            scanner.scan_filter_batch(
-                &bad_batch,
-                &genesis_hex,
-                &bad_chain.to_hex(),
-                206_291,
-                206_292,
-                None,
-                |h| vane.verified_header(h),
-            ),
-            Err(ScannerError::Filter(FilterError::BlockIdMismatch {
-                height: 206_292,
-                ..
-            }))
-        ));
-
-        // Honest batch succeeds with header_bound_count == 2 and hit_heights == ["206292"].
-        let scan_json = ok(
-            scanner.scan_filter_batch(
-                &batch_bytes,
-                &genesis_hex,
-                &end_hex,
-                206_291,
-                206_292,
-                None,
-                |h| vane.verified_header(h),
-            ),
-            "scan honest",
-        );
-        assert!(scan_json.contains("\"header_bound_count\":2"));
-        assert!(scan_json.contains("\"hit_heights\":[\"206292\"]"));
-        assert!(scan_json.contains("\"already_scanned\":false"));
-
-        // Mutation check: 1-nick coinbase tamper fails closed with `header_commitment_mismatch`.
-        let tampered_proto = pb_block_details_response(
-            h292.block_id(),
-            206_292,
-            h292.parent(),
-            h292.timestamp(),
-            h292.epoch_counter(),
-            h292.target().as_bignum().as_le_bytes(),
-            h292.accumulated_work().as_bignum().as_le_bytes(),
-            &[],
-            &[(fund_pkh, 20_132_660), (miner_pkh, 80_530_637)],
-            h292.msg(),
-            h292.version(),
-        );
-        let tampered_frame = grpc_web_frame(&tampered_proto, Some("grpc-status: 0\r\n"));
-        ok(
-            scanner.begin_hit_block(206_292, &h292.block_id().to_base58(), 2, 2),
-            "begin tamper",
-        );
-        ok(
-            scanner.push_block_details_frame(0, &tampered_frame, false),
-            "u0",
-        );
-        ok(
-            scanner.push_block_details_frame(1, &tampered_frame, false),
-            "u1",
-        );
-        let _ = ok(scanner.finalize_block_details(), "finalize tamper");
-        assert_eq!(
-            scanner.commit_hit_block(|h| vane.verified_header(h)),
-            Err(ScannerError::Ledger(LedgerError::HeaderCommitmentMismatch))
-        );
-        assert_eq!(scanner.applied_block_count(), 0);
-
-        // Honest 2-of-2 #206,292 commits with header_verified: true and balance_nicks: "20132659".
-        let honest_proto = pb_block_details_response(
-            h292.block_id(),
-            206_292,
-            h292.parent(),
-            h292.timestamp(),
-            h292.epoch_counter(),
-            h292.target().as_bignum().as_le_bytes(),
-            h292.accumulated_work().as_bignum().as_le_bytes(),
-            &[],
-            &[(fund_pkh, 20_132_659), (miner_pkh, 80_530_637)],
-            h292.msg(),
-            h292.version(),
-        );
-        let honest_frame = grpc_web_frame(&honest_proto, Some("grpc-status: 0\r\n"));
-        ok(
-            scanner.begin_hit_block(206_292, &h292.block_id().to_base58(), 2, 2),
-            "begin honest",
-        );
-        ok(
-            scanner.push_block_details_frame(0, &honest_frame, false),
-            "u0",
-        );
-        ok(
-            scanner.push_block_details_frame(1, &honest_frame, false),
-            "u1",
-        );
-        let start_json = ok(scanner.finalize_block_details(), "finalize honest");
-        assert!(start_json.contains("\"tx_ids\":[]"));
-        let commit_json = ok(
-            scanner.commit_hit_block(|h| vane.verified_header(h)),
-            "commit honest",
-        );
-        assert!(commit_json.contains("\"header_verified\":true"));
-        assert!(commit_json.contains("\"applied_block_count\":1"));
-
-        ok(scanner.mark_batch_scanned(206_291), "mark scanned");
-        ok(
-            scanner.finalize_scan(
-                206_291,
-                206_292,
-                &h292.block_id().to_base58(),
-                &end_hex,
-                None,
-                |h| vane.verified_header(h),
-            ),
-            "finalize scan",
-        );
-
-        let status = scanner.status_json();
-        assert!(status.contains("\"first_height\":\"206291\""));
-        assert!(status.contains("\"tip_height\":\"206292\""));
-        assert!(status.contains("\"header_bound_count\":2"));
-        assert!(status.contains("\"applied_block_count\":1"));
-        assert!(status.contains("\"balance_nicks\":\"20132659\""));
-    }
-
-    #[test]
-    fn prefix_extension_abort_retry_and_prefix_mismatch_rollback() {
-        let alice = test_digest(500);
-        let b2048 = test_digest(2048);
-        let b2049 = test_digest(2049);
-        let b2050 = test_digest(2050);
-        let b2051 = test_digest(2051);
-        let tx2049 = test_digest(9049);
-        let tx2051 = test_digest(9051);
-        let genesis_hex = FilterHeader::GENESIS_PREV.to_hex();
-
-        let f2048 = ok(BlockFilter::encode(2048, b2048, &[]), "f2048");
-        let f2049 = ok(
-            BlockFilter::encode(2049, b2049, &[Identity::FirstName(alice)]),
-            "f2049",
-        );
-        let f2050 = ok(BlockFilter::encode(2050, b2050, &[]), "f2050");
-        let f2051 = ok(
-            BlockFilter::encode(2051, b2051, &[Identity::FirstName(alice)]),
-            "f2051",
-        );
-
-        let batch_50 = ok(
-            encode_filter_batch(&[f2048.clone(), f2049.clone(), f2050.clone()]),
-            "b50",
-        );
-        let chain_50 = ok(
-            compute_filter_header_chain(
-                FilterHeader::GENESIS_PREV,
-                &[f2048.clone(), f2049.clone(), f2050.clone()],
-            ),
-            "c50",
-        );
-
-        let mut scanner = VaneFilterScanner::new();
-        ok(scanner.add_watch_first_name(&alice.to_base58()), "watch");
-
-        // Commit initial tail 2048..=2050 with confirmed hit at 2049 (+1000 nicks).
-        let s1 = ok(
-            scanner.scan_filter_batch(
-                &batch_50,
-                &genesis_hex,
-                &chain_50.to_hex(),
-                2048,
-                2050,
-                None,
-                |_| None,
-            ),
-            "scan 50",
-        );
-        assert!(s1.contains("\"hit_heights\":[\"2049\"]"));
-
-        // While pending_batch is active, a second scanFilterBatch fails with `pending_batch_exists` (TC-22).
-        assert_eq!(
-            scanner.scan_filter_batch(
-                &batch_50,
-                &genesis_hex,
-                &chain_50.to_hex(),
-                2048,
-                2050,
-                None,
-                |_| None,
-            ),
-            Err(ScannerError::Own(ScannerOwnError::PendingBatchExists))
-        );
-
-        let blk2049 = grpc_web_frame(
-            &pb_block_details_response(
-                b2049,
-                2049,
-                b2048,
-                100,
-                1,
-                &[1],
-                &[1],
-                &[tx2049],
-                &[(test_digest(77), 100)],
-                &[],
-                1,
-            ),
-            Some("grpc-status: 0\r\n"),
-        );
-        let sender = test_digest(4242);
-        let tx2049_frame = grpc_web_frame(
-            &pb_tx_details_v1_response(tx2049, b2049, b2048, 2049, &[sender], &[(alice, 1000)]),
-            Some("grpc-status: 0\r\n"),
-        );
-
-        // 2-of-3 quorum survives 1 malformed upstream reply on block details.
-        ok(
-            scanner.begin_hit_block(2049, &b2049.to_base58(), 2, 3),
-            "begin 2049",
-        );
-        ok(scanner.push_block_details_frame(0, &blk2049, false), "b0");
-        ok(scanner.push_block_details_frame(1, &blk2049, false), "b1");
-        ok(
-            scanner.push_block_details_frame(2, &[0x01, 0, 0, 0, 0], false),
-            "b2 bad",
-        );
-        let _ = ok(scanner.finalize_block_details(), "fin 2049");
-        ok(
-            scanner.push_tx_details_frame(0, 0, &tx2049_frame, false),
-            "t0",
-        );
-        ok(
-            scanner.push_tx_details_frame(0, 1, &tx2049_frame, false),
-            "t1",
-        );
-        ok(scanner.push_tx_details_failure(0, 2, true), "t2 timeout");
-        ok(scanner.finalize_tx_details(0), "fin tx 2049");
-        ok(scanner.commit_hit_block(|_| None), "commit 2049");
-        ok(scanner.mark_batch_scanned(2048), "mark 50");
-        ok(
-            scanner.finalize_scan(
-                2048,
-                2050,
-                &b2050.to_base58(),
-                &chain_50.to_hex(),
-                None,
-                |_| None,
-            ),
-            "fin 50",
-        );
-        assert!(scanner
-            .balances_json()
-            .contains("\"balance_nicks\":\"1000\""));
-
-        // Strict extension 2048..=2051 with matching prefix skips 2049 and only returns 2051 (SEC-09).
-        let batch_51 = ok(
-            encode_filter_batch(&[f2048.clone(), f2049, f2050.clone(), f2051.clone()]),
-            "b51",
-        );
-        let chain_51 = ok(
-            compute_filter_header_chain(
-                FilterHeader::GENESIS_PREV,
-                &[
-                    f2048.clone(),
-                    f2049_copy(&b2049, alice),
-                    f2050.clone(),
-                    f2051.clone(),
-                ],
-            ),
-            "c51",
-        );
-        let s2 = ok(
-            scanner.scan_filter_batch(
-                &batch_51,
-                &genesis_hex,
-                &chain_51.to_hex(),
-                2048,
-                2051,
-                None,
-                |_| None,
-            ),
-            "scan 51",
-        );
-        assert!(s2.contains("\"hit_heights\":[\"2051\"]"));
-        assert!(s2.contains("\"already_scanned\":false"));
-
-        // Diverging 2-of-2 on 2051 -> divergence -> abortPendingBatch() preserves 2049 untouched (TC-22).
-        let blk2051 = grpc_web_frame(
-            &pb_block_details_response(
-                b2051,
-                2051,
-                b2050,
-                101,
-                1,
-                &[1],
-                &[1],
-                &[tx2051],
-                &[(test_digest(77), 100)],
-                &[],
-                1,
-            ),
-            Some("grpc-status: 0\r\n"),
-        );
-        let tx2051_a = grpc_web_frame(
-            &pb_tx_details_v1_response(tx2051, b2051, b2050, 2051, &[sender], &[(alice, 500)]),
-            Some("grpc-status: 0\r\n"),
-        );
-        let tx2051_b = grpc_web_frame(
-            &pb_tx_details_v1_response(tx2051, b2051, b2050, 2051, &[sender], &[(alice, 999)]),
-            Some("grpc-status: 0\r\n"),
-        );
-        ok(
-            scanner.begin_hit_block(2051, &b2051.to_base58(), 2, 2),
-            "begin 2051",
-        );
-        ok(scanner.push_block_details_frame(0, &blk2051, false), "b0");
-        ok(scanner.push_block_details_frame(1, &blk2051, false), "b1");
-        let _ = ok(scanner.finalize_block_details(), "fin 2051");
-        ok(scanner.push_tx_details_frame(0, 0, &tx2051_a, false), "t0");
-        ok(scanner.push_tx_details_frame(0, 1, &tx2051_b, false), "t1");
-        assert_eq!(
-            scanner.finalize_tx_details(0),
-            Err(ScannerError::Own(ScannerOwnError::Divergence))
-        );
-        assert_eq!(scanner.abort_pending_batch(), 0);
-        assert!(scanner
-            .balances_json()
-            .contains("\"balance_nicks\":\"1000\""));
-        assert_eq!(scanner.applied_block_count(), 1);
-
-        // Retry of 2048..=2051 still reports hit_heights == ["2051"] and commits cleanly!
-        let s2_retry = ok(
-            scanner.scan_filter_batch(
-                &batch_51,
-                &genesis_hex,
-                &chain_51.to_hex(),
-                2048,
-                2051,
-                None,
-                |_| None,
-            ),
-            "scan 51 retry",
-        );
-        assert!(s2_retry.contains("\"hit_heights\":[\"2051\"]"));
-        ok(
-            scanner.begin_hit_block(2051, &b2051.to_base58(), 2, 2),
-            "begin 2051 retry",
-        );
-        ok(scanner.push_block_details_frame(0, &blk2051, false), "b0");
-        ok(scanner.push_block_details_frame(1, &blk2051, false), "b1");
-        let _ = ok(scanner.finalize_block_details(), "fin 2051 retry");
-        ok(scanner.push_tx_details_frame(0, 0, &tx2051_a, false), "t0");
-        ok(scanner.push_tx_details_frame(0, 1, &tx2051_a, false), "t1");
-        ok(scanner.finalize_tx_details(0), "fin tx 2051 retry");
-        ok(scanner.commit_hit_block(|_| None), "commit 2051");
-        ok(scanner.mark_batch_scanned(2048), "mark 51");
-        assert!(scanner
-            .balances_json()
-            .contains("\"balance_nicks\":\"1500\""));
-
-        // Strict-extension prefix-mismatch else-arm (TC-21): longer batch 2048..=2052 with
-        // identical prev_filter_header but replaced block_id/filter at 2049 MUST roll back 2049 & 2051,
-        // drop old cursor, and return 2049 in hit_heights.
-        let b2049_reorg = test_digest(8049);
-        let b2052 = test_digest(2052);
-        let f2049_reorg = ok(
-            BlockFilter::encode(2049, b2049_reorg, &[Identity::FirstName(alice)]),
-            "f2049 reorg",
-        );
-        let f2052 = ok(BlockFilter::encode(2052, b2052, &[]), "f2052");
-        let reorg_filters = vec![f2048, f2049_reorg, f2050, f2051, f2052];
-        let reorg_batch = ok(encode_filter_batch(&reorg_filters), "reorg batch");
-        let reorg_chain = ok(
-            compute_filter_header_chain(FilterHeader::GENESIS_PREV, &reorg_filters),
-            "reorg chain",
-        );
-        let s_reorg = ok(
-            scanner.scan_filter_batch(
-                &reorg_batch,
-                &genesis_hex,
-                &reorg_chain.to_hex(),
-                2048,
-                2052,
-                None,
-                |_| None,
-            ),
-            "scan reorg",
-        );
-        assert!(s_reorg.contains("\"hit_heights\":[\"2049\",\"2051\"]"));
-        assert_eq!(scanner.applied_block_count(), 0);
-        assert!(scanner.balances_json().contains("\"balance_nicks\":\"0\""));
-    }
-
-    fn f2049_copy(b2049: &Digest, alice: Digest) -> BlockFilter {
-        ok(
-            BlockFilter::encode(2049, *b2049, &[Identity::FirstName(alice)]),
-            "f2049 copy",
-        )
-    }
-
-    #[test]
-    fn cross_batch_chaining_first_height_pin_tx_errors_and_u128_precision() {
-        let alice = test_digest(600);
-        let b0 = test_digest(601);
-        let b1 = test_digest(602);
-        let b2 = test_digest(603);
-        let genesis_hex = FilterHeader::GENESIS_PREV.to_hex();
-
-        let f0 = ok(BlockFilter::encode(2048, b0, &[]), "f0");
-        let f1 = ok(BlockFilter::encode(2049, b1, &[]), "f1");
-        let f2 = ok(BlockFilter::encode(2050, b2, &[]), "f2");
-
-        let batch_a = ok(encode_filter_batch(core::slice::from_ref(&f0)), "ba");
-        let chain_a = ok(
-            compute_filter_header_chain(FilterHeader::GENESIS_PREV, &[f0]),
-            "ca",
-        );
-        let batch_b_broken = ok(encode_filter_batch(core::slice::from_ref(&f1)), "bb");
-        let wrong_prev = ok(
-            FilterHeader::from_hex(
-                "abababababababababababababababababababababababababababababababab",
-            ),
-            "wrong prev",
-        );
-        let chain_b_broken = ok(compute_filter_header_chain(wrong_prev, &[f1]), "cb");
-
-        let mut scanner = VaneFilterScanner::new();
-        ok(scanner.add_watch_first_name(&alice.to_base58()), "watch");
-
-        // Scan and finalize batch_a (pins first_height = 2048).
-        let _ = ok(
-            scanner.scan_filter_batch(
-                &batch_a,
-                &genesis_hex,
-                &chain_a.to_hex(),
-                2048,
-                2048,
-                None,
-                |_| None,
-            ),
-            "scan a",
-        );
-        ok(scanner.mark_batch_scanned(2048), "mark a");
-        ok(
-            scanner.finalize_scan(2048, 2048, &b0.to_base58(), &chain_a.to_hex(), None, |_| {
-                None
-            }),
-            "fin a",
-        );
-
-        // Pre-mutation first_height check rejects genesis batch at different first_height (SEC-10).
-        let batch_shifted = ok(encode_filter_batch(core::slice::from_ref(&f2)), "shifted");
-        let chain_shifted = ok(
-            compute_filter_header_chain(FilterHeader::GENESIS_PREV, &[f2]),
-            "cshifted",
-        );
-        assert_eq!(
-            scanner.scan_filter_batch(
-                &batch_shifted,
-                &genesis_hex,
-                &chain_shifted.to_hex(),
-                2050,
-                2050,
-                None,
-                |_| None,
-            ),
-            Err(ScannerError::Own(ScannerOwnError::FirstHeightChanged))
-        );
-
-        // Broken cross-batch prev_filter_header rejected by finalizeScan (`scan_continuity_mismatch`).
-        let _ = ok(
-            scanner.scan_filter_batch(
-                &batch_b_broken,
-                &wrong_prev.to_hex(),
-                &chain_b_broken.to_hex(),
-                2049,
-                2049,
-                None,
-                |_| None,
-            ),
-            "scan broken b",
-        );
-        ok(scanner.mark_batch_scanned(2049), "mark broken b");
-        assert_eq!(
-            scanner.finalize_scan(
-                2048,
-                2049,
-                &b1.to_base58(),
-                &chain_b_broken.to_hex(),
-                None,
-                |_| None,
-            ),
-            Err(ScannerError::Own(ScannerOwnError::ScanContinuityMismatch))
-        );
-        // Tip mismatch rejected on finalizeScan.
-        assert_eq!(
-            scanner.finalize_scan(2048, 2048, &b1.to_base58(), &chain_a.to_hex(), None, |_| {
-                None
-            }),
-            Err(ScannerError::Own(ScannerOwnError::TipMismatch))
-        );
-
-        // Phase-union invariant: begin_hit_block without a pending batch fails closed (`NoPendingBatch`).
-        let mut s2 = VaneFilterScanner::new();
-        ok(s2.add_watch_first_name(&alice.to_base58()), "watch");
-        assert_eq!(
-            s2.begin_hit_block(10, &b1.to_base58(), 1, 1),
-            Err(ScannerError::Own(ScannerOwnError::NoPendingBatch))
-        );
-
-        // Scan a 1-block pending batch at height 10 before opening nested hit-block rounds.
-        let f10 = ok(
-            BlockFilter::encode(10, b1, &[Identity::FirstName(alice)]),
-            "f10",
-        );
-        let b10 = ok(encode_filter_batch(core::slice::from_ref(&f10)), "b10");
-        let c10 = ok(
-            compute_filter_header_chain(FilterHeader::GENESIS_PREV, &[f10]),
-            "c10",
-        );
-        let _ = ok(
-            s2.scan_filter_batch(&b10, &genesis_hex, &c10.to_hex(), 10, 10, None, |_| None),
-            "scan 10",
-        );
-
-        let tx_ids: Vec<Digest> = (0..5).map(|i| test_digest(700 + i)).collect();
-        let blk_5tx = grpc_web_frame(
-            &pb_block_details_response(
-                b1,
-                10,
-                b0,
-                100,
-                1,
-                &[1],
-                &[1],
-                &tx_ids,
-                &[(test_digest(77), 100)],
-                &[],
-                1,
-            ),
-            Some("grpc-status: 0\r\n"),
-        );
-
-        // PendingTransaction
-        ok(s2.begin_hit_block(10, &b1.to_base58(), 1, 1), "begin pend");
-        ok(s2.push_block_details_frame(0, &blk_5tx, false), "b0");
-        let _ = ok(s2.finalize_block_details(), "fin");
-        let pend_frame = grpc_web_frame(&pb_tx_pending_response(), Some("grpc-status: 0\r\n"));
-        ok(s2.push_tx_details_frame(0, 0, &pend_frame, false), "t0");
-        assert_eq!(
-            s2.finalize_tx_details(0),
-            Err(ScannerError::Own(ScannerOwnError::PendingTransaction))
-        );
-
-        // ExpectedTxMismatch (server returns wrong tx_id)
-        ok(
-            s2.begin_hit_block(10, &b1.to_base58(), 1, 1),
-            "begin wrong tx",
-        );
-        ok(s2.push_block_details_frame(0, &blk_5tx, false), "b0");
-        let _ = ok(s2.finalize_block_details(), "fin");
-        let wrong_tx = grpc_web_frame(
-            &pb_tx_details_v1_response(test_digest(9999), b1, b0, 10, &[], &[(alice, 10)]),
-            Some("grpc-status: 0\r\n"),
-        );
-        ok(s2.push_tx_details_frame(0, 0, &wrong_tx, false), "t0");
-        assert_eq!(
-            s2.finalize_tx_details(0),
-            Err(ScannerError::Own(ScannerOwnError::ExpectedTxMismatch))
-        );
-
-        // TooManyConcurrentTxRounds (> MAX_CONCURRENT_TX_ROUNDS = 4)
-        ok(s2.begin_hit_block(10, &b1.to_base58(), 1, 1), "begin conc");
-        ok(s2.push_block_details_frame(0, &blk_5tx, false), "b0");
-        let start_5 = ok(s2.finalize_block_details(), "fin");
-        let mut sorted_txs = tx_ids;
-        sorted_txs.sort();
-        assert!(start_5.contains(&sorted_txs[0].to_base58()));
-        for (i, &tx_id) in sorted_txs.iter().enumerate().take(MAX_CONCURRENT_TX_ROUNDS) {
-            let f = grpc_web_frame(
-                &pb_tx_details_v1_response(tx_id, b1, b0, 10, &[], &[(alice, 10)]),
-                Some("grpc-status: 0\r\n"),
-            );
-            ok(s2.push_tx_details_frame(i as u32, 0, &f, false), "slot");
-        }
-        let extra = grpc_web_frame(
-            &pb_tx_details_v1_response(sorted_txs[4], b1, b0, 10, &[], &[(alice, 10)]),
-            Some("grpc-status: 0\r\n"),
-        );
-        assert_eq!(
-            s2.push_tx_details_frame(4, 0, &extra, false),
-            Err(ScannerError::Own(
-                ScannerOwnError::TooManyConcurrentTxRounds
-            ))
-        );
-        assert_eq!(s2.abort_pending_batch(), 0);
-
-        // u128 balance > u64::MAX serialized losslessly across 2 blocks each paying u64::MAX - 10.
-        let big_amt = u64::MAX - 10;
-        let expected_u128 = u128::from(big_amt) * 2;
-        let sender = test_digest(4243);
-        let b20 = test_digest(810);
-        let b21 = test_digest(812);
-        let f20 = ok(
-            BlockFilter::encode(20, b20, &[Identity::FirstName(alice)]),
-            "f20",
-        );
-        let f21 = ok(
-            BlockFilter::encode(21, b21, &[Identity::FirstName(alice)]),
-            "f21",
-        );
-        let big_batch = ok(
-            encode_filter_batch(&[f20.clone(), f21.clone()]),
-            "big batch",
-        );
-        let big_chain = ok(
-            compute_filter_header_chain(FilterHeader::GENESIS_PREV, &[f20, f21]),
-            "big chain",
-        );
-        let _ = ok(
-            s2.scan_filter_batch(
-                &big_batch,
-                &genesis_hex,
-                &big_chain.to_hex(),
-                20,
-                21,
-                None,
-                |_| None,
-            ),
-            "scan big",
-        );
-        for (h, bid, par, tid) in [
-            (20u64, b20, test_digest(809), test_digest(811)),
-            (21u64, b21, b20, test_digest(813)),
-        ] {
-            let blk = grpc_web_frame(
-                &pb_block_details_response(
-                    bid,
-                    h,
-                    par,
-                    100,
-                    1,
-                    &[1],
-                    &[1],
-                    &[tid],
-                    &[(test_digest(77), 100)],
-                    &[],
-                    1,
-                ),
-                Some("grpc-status: 0\r\n"),
-            );
-            let txf = grpc_web_frame(
-                &pb_tx_details_v1_response(tid, bid, par, h, &[sender], &[(alice, big_amt)]),
-                Some("grpc-status: 0\r\n"),
-            );
-            ok(s2.begin_hit_block(h, &bid.to_base58(), 1, 1), "begin big");
-            ok(s2.push_block_details_frame(0, &blk, false), "b0");
-            let _ = ok(s2.finalize_block_details(), "fin big");
-            ok(s2.push_tx_details_frame(0, 0, &txf, false), "t0");
-            ok(s2.finalize_tx_details(0), "fin tx big");
-            ok(s2.commit_hit_block(|_| None), "commit big");
-        }
-        ok(s2.mark_batch_scanned(20), "mark big");
-        assert!(s2
-            .balances_json()
-            .contains(&format!("\"balance_nicks\":\"{expected_u128}\"")));
-
-        // Orphaned committed batch strictly below `first_height` before pinning MUST be rejected
-        // by `finalize_scan` (`ScanContinuityMismatch`) rather than silently retained.
-        let mut s_orphan = VaneFilterScanner::new();
-        ok(s_orphan.add_watch_first_name(&alice.to_base58()), "watch");
-        let f_low = ok(BlockFilter::encode(0, test_digest(910), &[]), "f_low");
-        let b_low = ok(encode_filter_batch(core::slice::from_ref(&f_low)), "b_low");
-        let c_low = ok(
-            compute_filter_header_chain(FilterHeader::GENESIS_PREV, &[f_low]),
-            "c_low",
-        );
-        let _ = ok(
-            s_orphan.scan_filter_batch(&b_low, &genesis_hex, &c_low.to_hex(), 0, 0, None, |_| None),
-            "scan low",
-        );
-        ok(s_orphan.mark_batch_scanned(0), "mark low");
-
-        let b_hi_id = test_digest(911);
-        let f_hi = ok(BlockFilter::encode(2048, b_hi_id, &[]), "f_hi");
-        let b_hi = ok(encode_filter_batch(core::slice::from_ref(&f_hi)), "b_hi");
-        let c_hi = ok(
-            compute_filter_header_chain(FilterHeader::GENESIS_PREV, &[f_hi]),
-            "c_hi",
-        );
-        let _ = ok(
-            s_orphan.scan_filter_batch(
-                &b_hi,
-                &genesis_hex,
-                &c_hi.to_hex(),
-                2048,
-                2048,
-                None,
-                |_| None,
-            ),
-            "scan hi",
-        );
-        ok(s_orphan.mark_batch_scanned(2048), "mark hi");
-        assert_eq!(
-            s_orphan.finalize_scan(
-                2048,
-                2048,
-                &b_hi_id.to_base58(),
-                &c_hi.to_hex(),
-                None,
-                |_| None
-            ),
-            Err(ScannerError::Own(ScannerOwnError::ScanContinuityMismatch))
-        );
-    }
-
-    #[test]
-    fn scanner_enforces_checkpoint_filter_anchor_and_sec02_truncation_and_retroactive_pin() {
-        use nocket_core::checkpoint::{CheckpointAnchor, CheckpointProof, FilterAnchor, Network};
-        use nocket_core::{BigNum, Target, Work};
-
-        let alice = test_digest(1200);
-        let b_59 = test_digest(1259);
-        let b_60 = test_digest(1260);
-        let b_61 = test_digest(1261);
-        let b_62 = test_digest(1262);
-        let genesis_hex = FilterHeader::GENESIS_PREV.to_hex();
-
-        let f_59 = ok(BlockFilter::encode(40_959, b_59, &[]), "f_59");
-        let f_60 = ok(
-            BlockFilter::encode(40_960, b_60, &[Identity::FirstName(alice)]),
-            "f_60",
-        );
-        let f_61 = ok(BlockFilter::encode(40_961, b_61, &[]), "f_61");
-        let f_62 = ok(BlockFilter::encode(40_962, b_62, &[]), "f_62");
-
-        let fh_60 = ok(
-            compute_filter_header_chain(FilterHeader::GENESIS_PREV, core::slice::from_ref(&f_60)),
-            "fh_60",
-        );
-        let fh_61 = ok(
-            compute_filter_header_chain(fh_60, core::slice::from_ref(&f_61)),
-            "fh_61",
-        );
-        let fh_62 = ok(
-            compute_filter_header_chain(fh_61, core::slice::from_ref(&f_62)),
-            "fh_62",
-        );
-
-        let target = Target::new(ok(BigNum::from_le_bytes(&[0xff]), "target"));
-        let work = Work::new(ok(BigNum::from_le_bytes(&[0x01, 0x02]), "work"));
-        let fa = ok(FilterAnchor::new(40_960, fh_61), "fa");
-        let cp = Checkpoint::new(
-            ok(
-                CheckpointAnchor::new(
-                    Network::Mainnet,
-                    40_961,
-                    b_61,
-                    b_60,
-                    170_141_183_460_469_231,
-                    1,
-                    target,
-                    work,
-                    Some(fa),
-                ),
-                "anchor",
-            ),
-            CheckpointProof::Pinned,
-        );
-
-        // 1. Tampered filter at 40960 fails with FilterHeaderMismatch.
-        let mut s = VaneFilterScanner::new();
-        let f_60_bad = ok(BlockFilter::encode(40_960, b_60, &[]), "f_60_bad");
-        let fh_61_bad = ok(
-            compute_filter_header_chain(
-                FilterHeader::GENESIS_PREV,
-                &[f_60_bad.clone(), f_61.clone()],
-            ),
-            "fh_61_bad",
-        );
-        let bad_batch = ok(encode_filter_batch(&[f_60_bad, f_61.clone()]), "bad_batch");
-        assert_eq!(
-            s.scan_filter_batch(
-                &bad_batch,
-                &genesis_hex,
-                &fh_61_bad.to_hex(),
-                40_960,
-                40_961,
-                Some(&cp),
-                |_| None,
-            ),
-            Err(ScannerError::Checkpoint(
-                CheckpointError::FilterHeaderMismatch {
-                    expected: fh_61,
-                    observed: fh_61_bad,
-                }
-            ))
-        );
-
-        // 2. first_h < fa.first_height fails with FilterAnchorFirstHeightMismatch.
-        let fh_before = ok(
-            compute_filter_header_chain(
-                FilterHeader::GENESIS_PREV,
-                &[f_59.clone(), f_60.clone(), f_61.clone()],
-            ),
-            "fh_before",
-        );
-        let before_batch = ok(
-            encode_filter_batch(&[f_59, f_60.clone(), f_61.clone()]),
-            "before",
-        );
-        assert_eq!(
-            s.scan_filter_batch(
-                &before_batch,
-                &genesis_hex,
-                &fh_before.to_hex(),
-                40_959,
-                40_961,
-                Some(&cp),
-                |_| None,
-            ),
-            Err(ScannerError::Checkpoint(
-                CheckpointError::FilterAnchorFirstHeightMismatch {
-                    anchor_first_height: 40_960,
-                    batch_first_height: 40_959,
-                }
-            ))
-        );
-
-        // 3. SEC-02 truncation: scanning only [40960] and calling finalize_scan before cp_h (40961)
-        //    MUST fail closed with DiscontinuousFilterRange.
-        let b_60_only = ok(encode_filter_batch(core::slice::from_ref(&f_60)), "b_60");
-        let _ = ok(
-            s.scan_filter_batch(
-                &b_60_only,
-                &genesis_hex,
-                &fh_60.to_hex(),
-                40_960,
-                40_960,
-                Some(&cp),
-                |_| None,
-            ),
-            "scan 40960",
-        );
-        ok(s.mark_batch_scanned(40_960), "mark 40960");
-        assert_eq!(
-            s.finalize_scan(
-                40_960,
-                40_960,
-                &b_60.to_base58(),
-                &fh_60.to_hex(),
-                Some(&cp),
-                |_| None
-            ),
-            Err(ScannerError::Checkpoint(
-                CheckpointError::DiscontinuousFilterRange {
-                    checkpoint_height: 40_961,
-                    first_height: 40_960,
-                    last_height: 40_960,
-                }
-            ))
-        );
-
-        // 4. Mid-span Included [40961] with prev = fh_60 verifies; Extended [40962] rejects wrong
-        //    prev and accepts fh_61; finalize_scan [40960..=40962] succeeds.
-        let b_61_only = ok(encode_filter_batch(core::slice::from_ref(&f_61)), "b_61");
-        let _ = ok(
-            s.scan_filter_batch(
-                &b_61_only,
-                &fh_60.to_hex(),
-                &fh_61.to_hex(),
-                40_961,
-                40_961,
-                Some(&cp),
-                |_| None,
-            ),
-            "scan mid 40961",
-        );
-        ok(s.mark_batch_scanned(40_961), "mark 40961");
-
-        let b_62_only = ok(encode_filter_batch(core::slice::from_ref(&f_62)), "b_62");
-        let wrong_fh_62 = ok(
-            compute_filter_header_chain(fh_60, core::slice::from_ref(&f_62)),
-            "wrong fh_62",
-        );
-        assert_eq!(
-            s.scan_filter_batch(
-                &b_62_only,
-                &fh_60.to_hex(),
-                &wrong_fh_62.to_hex(),
-                40_962,
-                40_962,
-                Some(&cp),
-                |_| None,
-            ),
-            Err(ScannerError::Checkpoint(
-                CheckpointError::FilterHeaderMismatch {
-                    expected: fh_61,
-                    observed: fh_60,
-                }
-            ))
-        );
-        let _ = ok(
-            s.scan_filter_batch(
-                &b_62_only,
-                &fh_61.to_hex(),
-                &fh_62.to_hex(),
-                40_962,
-                40_962,
-                Some(&cp),
-                |_| None,
-            ),
-            "scan ext 40962",
-        );
-        ok(s.mark_batch_scanned(40_962), "mark 40962");
-        ok(
-            s.finalize_scan(
-                40_960,
-                40_962,
-                &b_62.to_base58(),
-                &fh_62.to_hex(),
-                Some(&cp),
-                |_| None,
-            ),
-            "finalize 40960..=40962",
-        );
-
-        // 5. SEC-02 retroactive pin: batch scanned while unpinned (verified_checkpoint_id == None)
-        //    MUST be rejected by finalize_scan(Some(&cp)) until re-scanned against cp.
-        let mut s_retro = VaneFilterScanner::new();
-        let b_60_61 = ok(encode_filter_batch(&[f_60, f_61]), "b_60_61");
-        let _ = ok(
-            s_retro.scan_filter_batch(
-                &b_60_61,
-                &genesis_hex,
-                &fh_61.to_hex(),
-                40_960,
-                40_961,
-                None,
-                |_| None,
-            ),
-            "scan unpinned",
-        );
-        ok(s_retro.mark_batch_scanned(40_960), "mark unpinned");
-        assert_eq!(
-            s_retro.finalize_scan(
-                40_960,
-                40_961,
-                &b_61.to_base58(),
-                &fh_61.to_hex(),
-                Some(&cp),
-                |_| None,
-            ),
-            Err(ScannerError::Checkpoint(
-                CheckpointError::DiscontinuousFilterRange {
-                    checkpoint_height: 40_961,
-                    first_height: 40_960,
-                    last_height: 40_961,
-                }
-            ))
-        );
-        // Re-scanning with Some(&cp) must NOT take AlreadyScanned (stamps verified_checkpoint_id)
-        // and then finalize_scan succeeds.
-        let rescan_json = ok(
-            s_retro.scan_filter_batch(
-                &b_60_61,
-                &genesis_hex,
-                &fh_61.to_hex(),
-                40_960,
-                40_961,
-                Some(&cp),
-                |_| None,
-            ),
-            "rescan pinned",
-        );
-        assert!(rescan_json.contains("\"already_scanned\":false"));
-        ok(s_retro.mark_batch_scanned(40_960), "mark rescan");
-        ok(
-            s_retro.finalize_scan(
-                40_960,
-                40_961,
-                &b_61.to_base58(),
-                &fh_61.to_hex(),
-                Some(&cp),
-                |_| None,
-            ),
-            "finalize after rescan",
-        );
-    }
-}
+#[path = "filters_tests.rs"]
+mod tests;

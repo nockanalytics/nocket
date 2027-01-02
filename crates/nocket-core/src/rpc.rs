@@ -55,6 +55,8 @@ pub const MAX_NOTE_DATA_KEY_BYTES: usize = 256;
 pub const MAX_NOTE_DATA_BLOB_BYTES: usize = 262_144;
 /// Maximum `SchnorrPubkey`s on a single legacy v0 `Lock`.
 pub const MAX_LOCK_PUBKEYS: usize = 64;
+/// Cumulative maximum `SchnorrPubkey`s across all legacy v0 `Lock`s in one balance page.
+pub const MAX_TOTAL_LOCK_PUBKEYS_PER_PAGE: usize = 8_192;
 
 /// Maximum blocks per `GetBlocks` page.
 pub const MAX_BLOCKS_PER_PAGE: usize = 1_000;
@@ -64,6 +66,10 @@ pub use nocket_pow::{MAX_COINBASE_ENTRIES, MAX_TXS_PER_BLOCK};
 pub const MAX_TOTAL_TX_IDS_PER_BLOCKS_PAGE: usize = 50_000;
 /// Maximum inputs or outputs on a single `TransactionDetails`.
 pub const MAX_TX_IO: usize = 4_096;
+/// Exact architectural upper bound for a `u64` Merkle tree axis (`MerkleProof.path`).
+pub const MAX_MERKLE_PATH_LEN: usize = 64;
+/// Cumulative ceiling per auxiliary repeated field across a `RawTransaction` before decode.
+pub const MAX_RAW_TX_AUX_ENTRIES: usize = MAX_TX_IO;
 /// Maximum byte length of `PageMsg.raw` or `PageMsg.decoded`.
 pub const MAX_PAGE_MSG_BYTES: usize = 65_536;
 /// Maximum byte length of dropped display/hex strings on `BigNum`.

@@ -1,9 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createOpfsNks1Store, openNks1Store } from "../src/opfs.js";
+import { moldBroadcastStatusSnapshot } from "../src/client.js";
+import {
+  createOpfsNks1Store,
+  MAX_STORAGE_SCOPE_LEN,
+  openFilterCacheStore,
+  openNks1Store,
+} from "../src/opfs.js";
+import { initSyncState, reduce as reduceSync } from "../src/sync.js";
 import {
   assertVerifiedMatchesManifest,
+  fetchMirrorBytes,
   MAX_CHECKPOINT_ANCHOR_BYTES,
   MAX_CHECKPOINT_BYTES,
   MAX_HEAD_JSON_BYTES,
@@ -15,6 +23,7 @@ import {
   moldWasmCodeError,
   NKC1_MAGIC_BYTES,
   NKC1_PREFIX_KEY_BYTES,
+  nowUnixSecs,
   PackMoldError,
   parseCheckpointBytes,
   parseHeadManifest,
@@ -24,6 +33,7 @@ import {
   parseSameOriginWorkerUrl,
   postGrpcWebUnary,
   readBoundedResponse,
+  runFetchHead,
   runFetchPack,
   sha256Hex,
 } from "../src/packs.js";
@@ -535,7 +545,7 @@ test("runFetchPack enforces exact byte_len and SHA-256 before returning bytes", 
 
 test("moldVerifiedTipJson, moldPokeOutcome, and assertVerifiedMatchesManifest use unified bigint noun", () => {
   const tipJson = JSON.stringify({
-    height: 206293,
+    height: "206293",
     block_id: "62pkTGeAai3vL27vmER1DQF1w2JBNqneUrCnk7ddH1eN5XpsWDzhMz9",
     parent: "7jHmxzZXqSuqZjNJcKDAH1vAYVvt17UJ1XkSENj28zDwyYRA1eyDLXj",
     pow_kind: "aipow",
@@ -548,6 +558,17 @@ test("moldVerifiedTipJson, moldPokeOutcome, and assertVerifiedMatchesManifest us
   assert.equal(tip.height, 206293n);
   assert.equal(tip.timestamp, 9223372093658978871n);
   assert.equal(tip.epochCounter, 661n);
+
+  // Lossless u64 height > Number.MAX_SAFE_INTEGER round-trips as BigInt; raw numeric height rejected.
+  const hugeTip = moldVerifiedTipJson(
+    JSON.stringify({ ...JSON.parse(tipJson), height: "9007199254740993" }),
+    SAMPLE_LIMITS
+  );
+  assert.equal(hugeTip.height, 9007199254740993n);
+  assertMoldCode(
+    () => moldVerifiedTipJson(JSON.stringify({ ...JSON.parse(tipJson), height: 206293 }), SAMPLE_LIMITS),
+    "invalid_wasm_json"
+  );
 
   const knownReject = moldPokeOutcome(
     JSON.stringify({ tag: "rejected", request_id: 7, code: "zk_composition_mismatch" }),
@@ -618,7 +639,7 @@ test("OPFS adapter enforces NKS1 magic, pre-read size cap, and degrades explicit
       return {
         async createSyncAccessHandle() {
           return {
-            getSize: () => SAMPLE_LIMITS.maxSaveBytes + 1,
+            getSize: () => SAMPLE_LIMITS.maxSaveBytes + 45,
             read: () => {
               readCalled = true;
               return 0;
@@ -639,18 +660,19 @@ test("OPFS adapter enforces NKS1 magic, pre-read size cap, and degrades explicit
 
 test("moldPackPlan validates exact schema, consecutive heights, and verify_from_index bounds", () => {
   const valid = {
-    first_height: 206291,
-    last_height: 206292,
+    first_height: "206291",
+    last_height: "206292",
     verify_from_index: 1,
+    reorg_fork_height: null,
     entries: [
       {
-        height: 206291,
+        height: "206291",
         block_id: "9vKX1PJTgBe1fpfiCdCrr7om1GCYomqccFcv4mqqiEFLoXzmmCaDC5D",
         parent: "7jHmxzZXqSuqZjNJcKDAH1vAYVvt17UJ1XkSENj28zDwyYRA1eyDLXj",
         pow_kind: "aipow",
       },
       {
-        height: 206292,
+        height: "206292",
         block_id: "62pkTGeAai3vL27vmER1DQF1w2JBNqneUrCnk7ddH1eN5XpsWDzhMz9",
         parent: "9vKX1PJTgBe1fpfiCdCrr7om1GCYomqccFcv4mqqiEFLoXzmmCaDC5D",
         pow_kind: "zkpow",
@@ -661,9 +683,26 @@ test("moldPackPlan validates exact schema, consecutive heights, and verify_from_
   assert.equal(molded.firstHeight, 206291n);
   assert.equal(molded.lastHeight, 206292n);
   assert.equal(molded.verifyFromIndex, 1);
+  assert.equal(molded.reorgForkHeight, null);
   assert.equal(molded.entries.length, 2);
   assert.equal(molded.entries[0].height, 206291n);
   assert.equal(molded.entries[1].powKind, "zkpow");
+
+  // Valid reorg_fork_height (< last_height) parses cleanly; >= last_height fails closed.
+  const moldedReorg = moldPackPlan(
+    JSON.stringify({ ...valid, reorg_fork_height: "206291" }),
+    SAMPLE_LIMITS
+  );
+  assert.equal(moldedReorg.reorgForkHeight, 206291n);
+  assertMoldCode(
+    () => moldPackPlan(JSON.stringify({ ...valid, reorg_fork_height: "206292" }), SAMPLE_LIMITS),
+    "invalid_wasm_json"
+  );
+  // Raw JSON number heights rejected.
+  assertMoldCode(
+    () => moldPackPlan(JSON.stringify({ ...valid, first_height: 206291 }), SAMPLE_LIMITS),
+    "invalid_wasm_json"
+  );
 
   // Out-of-bounds verify_from_index fails closed.
   assertMoldCode(
@@ -676,8 +715,8 @@ test("moldPackPlan validates exact schema, consecutive heights, and verify_from_
       moldPackPlan(
         JSON.stringify({
           ...valid,
-          last_height: 206293,
-          entries: [valid.entries[0], { ...valid.entries[1], height: 206293 }],
+          last_height: "206293",
+          entries: [valid.entries[0], { ...valid.entries[1], height: "206293" }],
         }),
         SAMPLE_LIMITS
       ),
@@ -806,7 +845,11 @@ test("parseCheckpointBytes, moldCheckpointJson, moldWasmCodeError, isTamper, and
   const cpId = "d".repeat(64);
   const scopedStore = createOpfsNks1Store(dirStub, SAMPLE_LIMITS, cpId);
   assert.equal(await scopedStore.load(), null);
-  assert.deepEqual(seenFileNames, [`state-${cpId}.nks1`]);
+  assert.deepEqual(seenFileNames, [
+    `state-${cpId}.nks1.a`,
+    `state-${cpId}.nks1.b`,
+    `state-${cpId}.nks1`,
+  ]);
   assertMoldCode(() => createOpfsNks1Store(dirStub, SAMPLE_LIMITS, "../evil"), "invalid_checkpoint");
   await assertRejectsMoldCode(openNks1Store(SAMPLE_LIMITS, undefined, "ZZZ"), "invalid_checkpoint");
 });
@@ -874,4 +917,465 @@ test("moldKernelLimits validates wallet RPC paths, skew ordering, and wallet_rpc
     mutate(copy);
     assertMoldCode(() => moldKernelLimits(JSON.stringify(copy)), "invalid_wasm_json");
   }
+});
+
+test("sync reducer falls back once from latest_block to tail on reorg conflict and emits rollback_filter_scanner", () => {
+  const manifest = parseHeadManifest(
+    new TextEncoder().encode(JSON.stringify(makeValidManifestObject())),
+    SAMPLE_LIMITS
+  );
+  const prevTip = Object.freeze({
+    height: 206292n,
+    blockId: "9vKX1PJTgBe1fpfiCdCrr7om1GCYomqccFcv4mqqiEFLoXzmmCaDC5D",
+    parent: "7jHmxzZXqSuqZjNJcKDAH1vAYVvt17UJ1XkSENj28zDwyYRA1eyDLXj",
+    powKind: "zkpow",
+    timestamp: 9223372093658978000n,
+    epochCounter: 660n,
+    accumulatedWorkHex: "0x3d9c375be72e1e000",
+    verifiedHeaderCount: 2,
+  });
+
+  // Boot with tip #206,292, request sync, receive head at #206,293 -> fetches latest_block.
+  let s = initSyncState("https://snapshots.nockanalytics.com");
+  ({ state: s } = reduceSync(s, {
+    type: "boot_loaded",
+    checkpoint: null,
+    tip: prevTip,
+    restoredFromOpfs: false,
+    storage: "memory",
+  }));
+  ({ state: s } = reduceSync(s, { type: "sync_requested", nowMs: 1000 }));
+  let cards;
+  ({ state: s, cards } = reduceSync(s, { type: "head_fetched", manifest, nowMs: 1001 }));
+  assert.equal(cards[0].type, "fetch_pack");
+  assert.equal(cards[0].kind, "latest_block");
+
+  ({ state: s, cards } = reduceSync(s, {
+    type: "pack_fetched",
+    kind: "latest_block",
+    bytes: new Uint8Array([1, 2, 3]),
+  }));
+  const req1 = cards[0].requestId;
+
+  // 1. latest_block hits header_conflict_with_verified_cache (e.g. 2-block reorg) -> single fallback to tail!
+  ({ state: s, cards } = reduceSync(s, {
+    type: "poke_completed",
+    outcome: {
+      tag: "event_rejected",
+      requestId: req1,
+      error: {
+        kind: "kernel_event_rejected",
+        code: "header_conflict_with_verified_cache",
+        isTamper: true,
+      },
+    },
+    verifyMs: 1,
+    nowMs: 1002,
+  }));
+  assert.equal(s.state, "syncing");
+  assert.equal(cards.length, 1);
+  assert.equal(cards[0].type, "fetch_pack");
+  assert.equal(cards[0].kind, "tail");
+
+  ({ state: s, cards } = reduceSync(s, {
+    type: "pack_fetched",
+    kind: "tail",
+    bytes: new Uint8Array([4, 5, 6]),
+  }));
+  const req2 = cards[0].requestId;
+
+  // 2a. If tail ALSO conflicts -> tamper_detected (no infinite loop!).
+  const { state: tampered } = reduceSync(s, {
+    type: "poke_completed",
+    outcome: {
+      tag: "event_rejected",
+      requestId: req2,
+      error: {
+        kind: "kernel_event_rejected",
+        code: "header_conflict_with_verified_cache",
+        isTamper: true,
+      },
+    },
+    verifyMs: 1,
+    nowMs: 1003,
+  });
+  assert.equal(tampered.state, "tamper_detected");
+
+  // 2b. If tail succeeds with reorgForkHeight = 206291n -> emits rollback_filter_scanner(206292n)
+  //     and preserves outcome.tip.verifiedHeaderCount cleanly!
+  const winningTip = Object.freeze({
+    height: 206293n,
+    blockId: manifest.tail.tipBlockId,
+    parent: "7jHmxzZXqSuqZjNJcKDAH1vAYVvt17UJ1XkSENj28zDwyYRA1eyDLXj",
+    powKind: "aipow",
+    timestamp: 9223372093658978871n,
+    epochCounter: 661n,
+    accumulatedWorkHex: "0x3d9c375be72e1f01a",
+    verifiedHeaderCount: 3,
+  });
+  const { state: reorged, cards: reorgCards } = reduceSync(s, {
+    type: "poke_completed",
+    outcome: {
+      tag: "verified",
+      requestId: req2,
+      firstHeight: 206291n,
+      lastHeight: 206293n,
+      tip: winningTip,
+      reorgForkHeight: 206291n,
+    },
+    verifyMs: 5,
+    nowMs: 1004,
+  });
+  assert.equal(reorged.state, "verified");
+  assert.equal(reorged.tip.verifiedHeaderCount, 3);
+  assert.deepEqual(reorgCards[0], {
+    type: "rollback_filter_scanner",
+    fromHeight: 206292n,
+  });
+  assert.equal(reorgCards[1].type, "save_nks1");
+});
+
+test("fetchMirrorBytes and runFetchHead/runFetchPack enforce no-referrer, timeout, and abort", async () => {
+  const seenOpts = [];
+  const fakeFetch = async (_url, opts) => {
+    seenOpts.push(opts);
+    return new Response(new Uint8Array([1, 2, 3]), { status: 200 });
+  };
+  const bytes = await fetchMirrorBytes(fakeFetch, "https://mirror.example/x", 16);
+  assert.deepEqual(bytes, new Uint8Array([1, 2, 3]));
+  assert.equal(seenOpts[0].referrerPolicy, "no-referrer");
+  assert.equal(seenOpts[0].redirect, "manual");
+  assert.equal(seenOpts[0].credentials, "omit");
+
+  // Pre-aborted signal fails immediately with "aborted" without calling fetch.
+  let fetchCalled = false;
+  const abortedCtrl = new AbortController();
+  abortedCtrl.abort("stop");
+  await assertRejectsMoldCode(
+    runFetchHead(
+      async () => {
+        fetchCalled = true;
+        return new Response("", { status: 200 });
+      },
+      "https://mirror.example",
+      SAMPLE_LIMITS,
+      { signal: abortedCtrl.signal }
+    ),
+    "aborted"
+  );
+  assert.equal(fetchCalled, false);
+
+  // Hanging fetch times out cleanly with "timeout".
+  await assertRejectsMoldCode(
+    fetchMirrorBytes(
+      async (_url, opts) =>
+        new Promise((_resolve, reject) => {
+          opts.signal.addEventListener("abort", () => reject(new Error("aborted")));
+        }),
+      "https://mirror.example/slow",
+      16,
+      { timeoutMs: 20 }
+    ),
+    "timeout"
+  );
+});
+
+test("dual-slot NKA1 OPFS handles alternating writes, mid-write corruption recovery, legacy migration, and scope isolation", async () => {
+  function makeInMemoryDir() {
+    const files = new Map();
+    const subdirs = new Map();
+    return {
+      files,
+      subdirs,
+      async getDirectoryHandle(name, { create = false } = {}) {
+        if (!subdirs.has(name)) {
+          if (!create) {
+            const err = new Error("missing dir");
+            err.name = "NotFoundError";
+            throw err;
+          }
+          subdirs.set(name, makeInMemoryDir());
+        }
+        return subdirs.get(name);
+      },
+      async getFileHandle(name, { create = false } = {}) {
+        if (!files.has(name)) {
+          if (!create) {
+            const err = new Error("missing");
+            err.name = "NotFoundError";
+            throw err;
+          }
+          files.set(name, new Uint8Array(0));
+        }
+        return {
+          async createSyncAccessHandle() {
+            return {
+              getSize: () => (files.get(name) ?? new Uint8Array(0)).byteLength,
+              read: (buf, { at = 0 } = {}) => {
+                const src = files.get(name) ?? new Uint8Array(0);
+                const slice = src.subarray(at, at + buf.byteLength);
+                buf.set(slice, 0);
+                return slice.byteLength;
+              },
+              truncate: (len) => {
+                const cur = files.get(name) ?? new Uint8Array(0);
+                files.set(name, cur.slice(0, len));
+              },
+              write: (data, { at = 0 } = {}) => {
+                const cur = files.get(name) ?? new Uint8Array(0);
+                const end = at + data.byteLength;
+                const next = new Uint8Array(Math.max(cur.byteLength, end));
+                next.set(cur, 0);
+                next.set(data, at);
+                files.set(name, next);
+                return data.byteLength;
+              },
+              flush: () => {},
+              close: () => {},
+            };
+          },
+        };
+      },
+      async removeEntry(name) {
+        if (!files.delete(name)) {
+          const err = new Error("missing");
+          err.name = "NotFoundError";
+          throw err;
+        }
+      },
+    };
+  }
+
+  const nks1A = new Uint8Array([0x4e, 0x4b, 0x53, 0x31, 0x01, 0x02]);
+  const nks1B = new Uint8Array([0x4e, 0x4b, 0x53, 0x31, 0x03, 0x04, 0x05]);
+  const nks1C = new Uint8Array([0x4e, 0x4b, 0x53, 0x31, 0x06, 0x07]);
+
+  // 1. Alternating .a / .b slots and mid-write corruption recovery to intact older slot.
+  const dir = makeInMemoryDir();
+  const store1 = createOpfsNks1Store(dir, SAMPLE_LIMITS);
+  assert.equal(await store1.load(), null);
+  await store1.save(nks1A);
+  assert.ok(dir.files.has("state.nks1.a"));
+  assert.ok(!dir.files.has("state.nks1.b"));
+  await store1.save(nks1B);
+  assert.ok(dir.files.has("state.nks1.a"));
+  assert.ok(dir.files.has("state.nks1.b"));
+
+  // Corrupt the newer .b slot (flip last byte) -> fresh store recovers .a!
+  const corruptedB = new Uint8Array(dir.files.get("state.nks1.b"));
+  corruptedB[corruptedB.length - 1] ^= 0xff;
+  dir.files.set("state.nks1.b", corruptedB);
+  const storeRecover = createOpfsNks1Store(dir, SAMPLE_LIMITS);
+  assert.deepEqual(await storeRecover.load(), nks1A);
+
+  // Corrupt .a too -> all slots corrupt -> throws opfs_corrupt.
+  const corruptedA = new Uint8Array(dir.files.get("state.nks1.a"));
+  corruptedA[corruptedA.length - 1] ^= 0xff;
+  dir.files.set("state.nks1.a", corruptedA);
+  const storeAllBad = createOpfsNks1Store(dir, SAMPLE_LIMITS);
+  await assertRejectsMoldCode(storeAllBad.load(), "opfs_corrupt");
+
+  // 2. Lazy save() before load() inspects existing slots and advances generation cleanly.
+  const dirLazy = makeInMemoryDir();
+  const sInit = createOpfsNks1Store(dirLazy, SAMPLE_LIMITS);
+  await sInit.save(nks1A); // gen 1 -> .a
+  const sLazy = createOpfsNks1Store(dirLazy, SAMPLE_LIMITS);
+  await sLazy.save(nks1B); // lazily sees gen 1 in .a -> writes gen 2 -> .b
+  assert.ok(dirLazy.files.has("state.nks1.b"));
+  const sRead = createOpfsNks1Store(dirLazy, SAMPLE_LIMITS);
+  assert.deepEqual(await sRead.load(), nks1B);
+
+  // 3. Legacy state.nks1 migration & cleanup after first NKA1 flush.
+  const dirLegacy = makeInMemoryDir();
+  dirLegacy.files.set("state.nks1", nks1A);
+  const sLegacy = createOpfsNks1Store(dirLegacy, SAMPLE_LIMITS);
+  assert.deepEqual(await sLegacy.load(), nks1A);
+  await sLegacy.save(nks1C);
+  assert.ok(dirLegacy.files.has("state.nks1.a"));
+  assert.ok(!dirLegacy.files.has("state.nks1"), "legacy file must be removed after NKA1 flush");
+
+  // 4. Scope isolation + invalid scope rejection BEFORE memory fallback.
+  await assertRejectsMoldCode(openNks1Store(SAMPLE_LIMITS, undefined, null, ""), "invalid_storage_scope");
+  await assertRejectsMoldCode(
+    openNks1Store(SAMPLE_LIMITS, undefined, null, " leading"),
+    "invalid_storage_scope"
+  );
+  await assertRejectsMoldCode(
+    openNks1Store(SAMPLE_LIMITS, undefined, null, "x".repeat(MAX_STORAGE_SCOPE_LEN + 1)),
+    "invalid_storage_scope"
+  );
+  await assertRejectsMoldCode(
+    openFilterCacheStore(SAMPLE_LIMITS, undefined, ""),
+    "invalid_storage_scope"
+  );
+
+  const rootOpfs = makeInMemoryDir();
+  const storageApi = { async getDirectory() { return rootOpfs; } };
+  const longScopeA = `nocket:leader:v1:https://mirror-a.example:cp:${"a".repeat(530)}`;
+  const longScopeB = `nocket:leader:v1:https://mirror-b.example:cp:${"b".repeat(530)}`;
+  const scopedA = await openNks1Store(SAMPLE_LIMITS, storageApi, null, longScopeA);
+  const scopedB = await openNks1Store(SAMPLE_LIMITS, storageApi, null, longScopeB);
+  assert.equal(scopedA.mode, "opfs");
+  assert.equal(scopedB.mode, "opfs");
+  await scopedA.save(nks1A);
+  await scopedB.save(nks1B);
+  assert.deepEqual(await scopedA.load(), nks1A);
+  assert.deepEqual(await scopedB.load(), nks1B);
+});
+
+test("moldBroadcastStatusSnapshot strictly validates all fields and rejects forged/polluted snapshots", () => {
+  const mirror = "https://snapshots.nockanalytics.com";
+  const tip = {
+    height: 206293n,
+    blockId: "9vKX1PJTgBe1fpfiCdCrr7om1GCYomqccFcv4mqqiEFLoXzmmCaDC5D",
+    parent: "7jHmxzZXqSuqZjNJcKDAH1vAYVvt17UJ1XkSENj28zDwyYRA1eyDLXj",
+    powKind: "aipow",
+    timestamp: 9223372093658978871n,
+    epochCounter: 661n,
+    accumulatedWorkHex: "0x3d9c375be72e1f01a",
+    verifiedHeaderCount: 3,
+  };
+  const checkpoint = {
+    schemaVersion: 1,
+    network: "mainnet",
+    checkpointId: "a".repeat(64),
+    height: 206292n,
+    blockId: "62pkTGeAai3vL27vmER1DQF1w2JBNqneUrCnk7ddH1eN5XpsWDzhMz9",
+    parent: "7jHmxzZXqSuqZjNJcKDAH1vAYVvt17UJ1XkSENj28zDwyYRA1eyDLXj",
+    timestamp: 9223372093658978871n,
+    epochCounter: 661n,
+    targetHex: "0xff",
+    accumulatedWorkHex: "0x3d9c375be72e1f01a",
+    filterAnchor: null,
+    proof: { tag: "pinned" },
+  };
+  const baseVerified = {
+    state: "verified",
+    storage: "opfs",
+    mirrorOrigin: mirror,
+    checkpoint: null,
+    tip,
+    progress: null,
+    blocks: [{ height: 206293n, blockId: tip.blockId, powKind: "aipow", state: "verified" }],
+    lastVerifyMs: 12.5,
+    lastCheckedAtMs: 1700000000000,
+    restoredFromOpfs: false,
+    error: null,
+    filterStatus: null,
+  };
+
+  // Valid unpinned verified snapshot accepted & frozen.
+  const okUnpinned = moldBroadcastStatusSnapshot(baseVerified, mirror, false, false);
+  assert.ok(okUnpinned !== null);
+  assert.equal(okUnpinned.tip.height, 206293n);
+  assert.ok(Object.isFrozen(okUnpinned));
+
+  // Valid checkpointed boot syncing snapshot with checkpoint: null is allowed (boot before WASM).
+  const bootSyncing = {
+    ...baseVerified,
+    state: "syncing",
+    tip: null,
+    blocks: null,
+    checkpoint: null,
+  };
+  assert.ok(moldBroadcastStatusSnapshot(bootSyncing, mirror, true, false) !== null);
+
+  // Checkpointed verified snapshot MUST carry checkpoint; null is rejected!
+  assert.equal(moldBroadcastStatusSnapshot(baseVerified, mirror, true, false), null);
+  assert.ok(
+    moldBroadcastStatusSnapshot({ ...baseVerified, checkpoint }, mirror, true, false) !== null
+  );
+
+  // Unpinned snapshot carrying forged checkpoint is rejected.
+  assert.equal(moldBroadcastStatusSnapshot({ ...baseVerified, checkpoint }, mirror, false, false), null);
+
+  // Verified state without tip is rejected.
+  assert.equal(moldBroadcastStatusSnapshot({ ...baseVerified, tip: null }, mirror, false, false), null);
+
+  // Wrong mirrorOrigin, extra forged keys, or __proto__ own property rejected.
+  assert.equal(
+    moldBroadcastStatusSnapshot({ ...baseVerified, mirrorOrigin: "https://evil.example" }, mirror, false, false),
+    null
+  );
+  assert.equal(
+    moldBroadcastStatusSnapshot({ ...baseVerified, extraField: 1 }, mirror, false, false),
+    null
+  );
+  const protoPolluted = Object.assign(Object.create(null), baseVerified);
+  protoPolluted["__proto__"] = { polluted: true };
+  assert.equal(moldBroadcastStatusSnapshot(protoPolluted, mirror, false, false), null);
+
+  // Forged filterStatus when !expectFilters is rejected; valid filterStatus when expectFilters accepted.
+  const validFilterStatus = {
+    state: "synced",
+    storage: "opfs",
+    firstHeight: 204800n,
+    tipHeight: 206293n,
+    tipBlockId: tip.blockId,
+    tipFilterHeader: "b".repeat(64),
+    headerBoundCount: 3,
+    appliedBlockCount: 1,
+    cachedEpochs: 0,
+    downloadedEpochs: 1,
+    restoredFromOpfs: false,
+    watchlist: ["8TvVfU7sbFoY8qV53ffUdBag7Kcqw8LXjsnYgY71nQ1biWE6giRYzkn"],
+    balances: [
+      {
+        firstName: "8TvVfU7sbFoY8qV53ffUdBag7Kcqw8LXjsnYgY71nQ1biWE6giRYzkn",
+        totalReceived: 1000n,
+        exactSpent: 0n,
+        ambiguousCount: 0n,
+        ambiguousMaxSum: 0n,
+        ambiguousSpends: [],
+        incompleteCoinbaseCount: 0n,
+        incompleteCoinbaseHeights: [],
+        status: { tag: "exact", balanceNicks: 1000n },
+      },
+    ],
+    error: null,
+  };
+  assert.equal(
+    moldBroadcastStatusSnapshot({ ...baseVerified, filterStatus: validFilterStatus }, mirror, false, false),
+    null
+  );
+  assert.ok(
+    moldBroadcastStatusSnapshot({ ...baseVerified, filterStatus: validFilterStatus }, mirror, false, true) !==
+      null
+  );
+
+  // Oversized hex work/target (>258 chars) and non-base58 digests are rejected by broadcast mold.
+  assert.equal(
+    moldBroadcastStatusSnapshot(
+      { ...baseVerified, tip: { ...tip, accumulatedWorkHex: `0x${"f".repeat(257)}` } },
+      mirror,
+      false,
+      false
+    ),
+    null
+  );
+  assert.equal(
+    moldBroadcastStatusSnapshot(
+      { ...baseVerified, checkpoint: { ...checkpoint, targetHex: `0x${"f".repeat(257)}` } },
+      mirror,
+      true,
+      false
+    ),
+    null
+  );
+  assert.equal(
+    moldBroadcastStatusSnapshot(
+      { ...baseVerified, tip: { ...tip, blockId: "0OIl-not-base58!" } },
+      mirror,
+      false,
+      false
+    ),
+    null
+  );
+
+  // Single-owner wall-clock helper fails closed on pre-epoch clocks and returns bigint seconds.
+  const secs = nowUnixSecs();
+  assert.equal(typeof secs, "bigint");
+  assert.ok(secs > 1_700_000_000n);
+  assertMoldCode(() => nowUnixSecs(-1000), "invalid_wall_clock");
+  assertMoldCode(() => nowUnixSecs(Number.NaN), "invalid_wall_clock");
 });

@@ -7,8 +7,8 @@
 import { assertVerifiedMatchesManifest, toVaneError } from "./packs.js";
 
 const MAX_U32 = 0xffff_ffff;
-const MAX_DISPLAY_BLOCKS = 20;
-const VALID_BLOCK_STATES = new Set(["queued", "proving", "verified", "rejected"]);
+export const MAX_DISPLAY_BLOCKS = 20;
+export const VALID_BLOCK_STATES = new Set(["queued", "proving", "verified", "rejected"]);
 
 function verifiedBlocksForTip(tip) {
   if (tip === null) {
@@ -246,12 +246,18 @@ export function reduce(state, event) {
         return { state: next, cards: [emitCard(next)] };
       }
 
-      // 4. Incremental next single block OR same-height differing block_id (defer to nocket-core).
+      // 4. Incremental next single block OR same-height differing block_id (defer to nocket-core;
+      //    single fallback to `tail` fires if `latest_block` conflicts due to a multi-block reorg).
       if (
         tip !== null &&
         (manifest.tail.lastHeight === tip.height + 1n || manifest.tail.lastHeight === tip.height)
       ) {
-        const pending = Object.freeze({ manifest, kind: "latest_block", requestId: null });
+        const pending = Object.freeze({
+          manifest,
+          kind: "latest_block",
+          requestId: null,
+          fallbackToTailUsed: false,
+        });
         const next = withStatus(state, { pending });
         return {
           state: next,
@@ -300,7 +306,12 @@ export function reduce(state, event) {
           manifest.tail.lastHeight === cp.height + 1n ||
           manifest.tail.lastHeight === cp.height
         ) {
-          const pending = Object.freeze({ manifest, kind: "latest_block", requestId: null });
+          const pending = Object.freeze({
+            manifest,
+            kind: "latest_block",
+            requestId: null,
+            fallbackToTailUsed: false,
+          });
           const next = withStatus(state, { pending });
           return {
             state: next,
@@ -318,7 +329,12 @@ export function reduce(state, event) {
       }
 
       // 5. Cold start (`tip === null`) OR overlapping/contiguous multi-block tail catch-up.
-      const pending = Object.freeze({ manifest, kind: "tail", requestId: null });
+      const pending = Object.freeze({
+        manifest,
+        kind: "tail",
+        requestId: null,
+        fallbackToTailUsed: false,
+      });
       const next = withStatus(state, { pending });
       return {
         state: next,
@@ -436,18 +452,8 @@ export function reduce(state, event) {
             ],
           };
         }
-        const verifiedHeaderCount =
-          state.checkpoint !== null
-            ? outcome.tip.verifiedHeaderCount
-            : state.tip === null
-              ? Number(outcome.lastHeight - outcome.firstHeight + 1n)
-              : outcome.lastHeight > state.tip.height
-                ? state.tip.verifiedHeaderCount + Number(outcome.lastHeight - state.tip.height)
-                : state.tip.verifiedHeaderCount;
-        const verifiedTip = Object.freeze({
-          ...outcome.tip,
-          verifiedHeaderCount,
-        });
+        const reorgForkHeight = outcome.reorgForkHeight ?? null;
+        const verifiedTip = outcome.tip;
         const settledBlocks =
           state.blocks !== null &&
           state.blocks.length > 0 &&
@@ -469,10 +475,17 @@ export function reduce(state, event) {
           error: null,
           pending: null,
         });
-        return {
-          state: next,
-          cards: [Object.freeze({ type: "save_nks1" }), emitCard(next)],
-        };
+        const cards = [];
+        if (reorgForkHeight !== null) {
+          cards.push(
+            Object.freeze({
+              type: "rollback_filter_scanner",
+              fromHeight: reorgForkHeight + 1n,
+            })
+          );
+        }
+        cards.push(Object.freeze({ type: "save_nks1" }), emitCard(next));
+        return { state: next, cards };
       }
 
       if (outcome.tag === "rejected") {
@@ -491,6 +504,40 @@ export function reduce(state, event) {
       }
 
       if (outcome.tag === "event_rejected") {
+        // Multi-block reorg fallback: when a 1-block `latest_block` conflicts with the verified
+        // cache and the mirror carries a multi-block `tail`, fetch the full `tail` once so
+        // `nocket-core` can evaluate the competing fork from its common ancestor.
+        if (
+          kind === "latest_block" &&
+          state.pending.fallbackToTailUsed !== true &&
+          manifest.tail.count > 1 &&
+          outcome.error.kind === "kernel_event_rejected" &&
+          outcome.error.code === "header_conflict_with_verified_cache"
+        ) {
+          const fallbackPending = Object.freeze({
+            manifest,
+            kind: "tail",
+            requestId: null,
+            fallbackToTailUsed: true,
+          });
+          const next = withStatus(state, {
+            progress: null,
+            blocks: retainVerifiedBlocks(state.blocks, state.tip),
+            pending: fallbackPending,
+          });
+          return {
+            state: next,
+            cards: [
+              Object.freeze({
+                type: "fetch_pack",
+                kind: "tail",
+                path: manifest.tail.path,
+                expectedByteLen: manifest.tail.byteLen,
+                expectedSha256: manifest.tail.sha256,
+              }),
+            ],
+          };
+        }
         if (
           outcome.error.kind === "kernel_event_rejected" &&
           outcome.error.isTamper === true

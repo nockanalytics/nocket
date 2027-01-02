@@ -346,6 +346,25 @@ fn fmt_query_failure(reason: &QueryFailure, f: &mut fmt::Formatter<'_>) -> fmt::
                 c.0
             )
         }
+        QueryFailure::VerifiedHeaderMismatch {
+            height,
+            field,
+            expected_block_id,
+            observed_block_id,
+        } => write!(
+            f,
+            "query failed: RPC reply contradicted verified header at #{height} on field {field} (expected {}, observed {})",
+            expected_block_id.to_base58(),
+            observed_block_id.to_base58(),
+        ),
+        QueryFailure::StaleSnapshot {
+            snapshot_height,
+            verified_height,
+            max_allowed_skew,
+        } => write!(
+            f,
+            "query failed: RPC snapshot height #{snapshot_height} is stale relative to verified height #{verified_height} (max allowed skew {max_allowed_skew})"
+        ),
     }
 }
 
@@ -583,6 +602,15 @@ pub struct VaneDriver {
     skew_retries: usize,
 }
 
+/// Single-owner wall-clock Unix timestamp helper for pre-STARK future-timestamp enforcement.
+/// Fails closed if the host clock precedes `UNIX_EPOCH`.
+pub(crate) fn wall_clock_unix_secs() -> Result<u64, VerifyError> {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| VerifyError::TimestampTooFarInFuture)
+}
+
 impl VaneDriver {
     /// Initialize a [`VaneDriver`] from a validated [`VaneConfig`] and caller-supplied
     /// `session_epoch` (binding opaque server pagination cursors to this process instance).
@@ -674,6 +702,13 @@ impl VaneDriver {
 
     pub fn verified_header_count(&self) -> usize {
         self.lock_kernel().kernel.verified_header_count()
+    }
+
+    /// Read-only check whether `cursor_id` is an active balance cursor for `selector`.
+    pub fn has_balance_cursor(&self, cursor_id: PageCursorId, selector: Identity) -> bool {
+        self.lock_kernel()
+            .kernel
+            .has_balance_cursor(cursor_id, selector)
     }
 
     fn start_step(&self, make_event: impl FnOnce(RequestId) -> Event) -> (RequestId, Vec<Card>) {
@@ -1179,11 +1214,26 @@ impl VaneDriver {
     }
 
     /// Verify a raw `NPK1` proof-pack blob via `nocket-core`'s native CPU verifier.
+    /// Holds a single kernel lock across planning, wall-clock future-timestamp validation, and
+    /// `Event::ProofPack` commit (zero TOCTOU window, zero extra pack clone).
     pub fn verify_pack(&self, pack_bytes: Vec<u8>) -> Result<VerifiedPackSummary, DriverError> {
-        let (request_id, cards) = self.start_step(|request_id| Event::ProofPack {
-            request_id,
-            bytes: pack_bytes,
-        });
+        let now_unix_secs = wall_clock_unix_secs().map_err(DriverError::ProofPackRejected)?;
+        let (request_id, cards) = {
+            let mut cell = self.lock_kernel();
+            let plan = cell
+                .kernel
+                .plan_pack_verification(RequestId(0), pack_bytes)
+                .map_err(|err| match err {
+                    PackPlanError::Verify(e) => DriverError::ProofPackRejected(e),
+                    PackPlanError::Reducer(e) => DriverError::ReducerRejected(e),
+                })?;
+            plan.check_timestamps_not_in_future(now_unix_secs)
+                .map_err(DriverError::ProofPackRejected)?;
+            let bytes = plan.into_bytes();
+            let request_id = cell.alloc_request_id();
+            let cards = cell.step(Event::ProofPack { request_id, bytes });
+            (request_id, cards)
+        };
         for card in cards {
             match card {
                 Card::ProofPackVerified {
@@ -1191,6 +1241,7 @@ impl VaneDriver {
                     first_height,
                     last_height,
                     tip,
+                    reorg_fork_height: _,
                 } if cid == request_id => {
                     return Ok(VerifiedPackSummary {
                         first_height,

@@ -216,7 +216,7 @@ pub fn encode_note(note: &Note) -> Result<pb_v2::BalanceEntry, ReencodeError> {
             lock,
             source,
             timelock,
-        } => pb_v2::note::NoteVersion::Legacy(pb_v1::Note {
+        } => pb_v2::note::NoteVersion::Legacy(Box::new(pb_v1::Note {
             origin_page: Some(pb_v1::BlockHeight {
                 value: note.origin_page,
             }),
@@ -229,7 +229,7 @@ pub fn encode_note(note: &Note) -> Result<pb_v2::BalanceEntry, ReencodeError> {
             }),
             assets: Some(pb_v1::Nicks { value: note.assets }),
             version: Some(pb_v1::NoteVersion { value: 0 }),
-        }),
+        })),
         NotePayload::V1 { note_data } => pb_v2::note::NoteVersion::V1(pb_v2::NoteV1 {
             version: Some(pb_v1::NoteVersion { value: 1 }),
             origin_page: Some(pb_v1::BlockHeight {

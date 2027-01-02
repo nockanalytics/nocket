@@ -19,6 +19,7 @@ import package_release as pr
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 RELEASE_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "release.yml"
+CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 
 
 def _load_yaml(path: Path) -> dict:
@@ -333,6 +334,118 @@ class PackageReleaseTests(unittest.TestCase):
                     dist_dir=dist,
                     cargo_toml=root / "Cargo.toml",
                 )
+
+    def test_package_refuses_host_paths_in_binary_and_symlinked_dirs_while_preserving_existing_tarballs(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "repo"
+            root.mkdir()
+            _write_fake_repo(root, version="0.1.0")
+
+            # 1. Native binary containing unremapped host paths fails closed, while serde/src/private is allowed.
+            for forbidden in (
+                b"/" + b"Users" + b"/alice/src/main.rs",
+                b"/private/var/folders/xx/bin",
+                b"/private/tmp/build/out",
+            ):
+                tainted = Path(td) / "tainted_bin"
+                tainted.write_bytes(_make_fake_binary("x86_64-unknown-linux-gnu") + forbidden)
+                with self.assertRaisesRegex(ValueError, "unremapped host path prefix"):
+                    pr.package_release(
+                        tag="v0.1.0",
+                        target="x86_64-unknown-linux-gnu",
+                        binary_path=tainted,
+                        out_dir=Path(td) / "out_bad",
+                        source_date_epoch=1_700_000_000,
+                        repo_root=root,
+                    )
+
+            clean_with_serde = Path(td) / "clean_serde_bin"
+            clean_with_serde.write_bytes(
+                _make_fake_binary("x86_64-unknown-linux-gnu")
+                + b"/cargo/registry/src/serde-1.0.230/src/private/de.rs"
+            )
+            dist = Path(td) / "dist"
+            dist.mkdir()
+            sentinel = dist / "existing-other-target.tar.gz"
+            sentinel.write_bytes(b"keep-me")
+
+            out = pr.package_release(
+                tag="v0.1.0",
+                target="x86_64-unknown-linux-gnu",
+                binary_path=clean_with_serde,
+                out_dir=dist,
+                source_date_epoch=1_700_000_000,
+                repo_root=root,
+            )
+            self.assertTrue(out.is_file())
+            self.assertEqual(sentinel.read_bytes(), b"keep-me")
+
+            # 2. Symlinked out_dir, repo_root, and out_path all refused.
+            link_out_dir = Path(td) / "link_dist"
+            os.symlink(dist, link_out_dir)
+            with self.assertRaisesRegex(ValueError, "out_dir"):
+                pr.package_release(
+                    tag="v0.1.0",
+                    target="x86_64-unknown-linux-gnu",
+                    binary_path=clean_with_serde,
+                    out_dir=link_out_dir,
+                    source_date_epoch=1_700_000_000,
+                    repo_root=root,
+                )
+
+            link_repo = Path(td) / "link_repo"
+            os.symlink(root, link_repo)
+            with self.assertRaisesRegex(ValueError, "repo_root"):
+                pr.package_release(
+                    tag="v0.1.0",
+                    target="x86_64-unknown-linux-gnu",
+                    binary_path=clean_with_serde,
+                    out_dir=dist,
+                    source_date_epoch=1_700_000_000,
+                    repo_root=link_repo,
+                )
+
+            out.unlink()
+            outside_tar = Path(td) / "outside.tar.gz"
+            outside_tar.write_bytes(b"orig")
+            os.symlink(outside_tar, out)
+            with self.assertRaisesRegex(ValueError, "symlink or non-regular"):
+                pr.package_release(
+                    tag="v0.1.0",
+                    target="x86_64-unknown-linux-gnu",
+                    binary_path=clean_with_serde,
+                    out_dir=dist,
+                    source_date_epoch=1_700_000_000,
+                    repo_root=root,
+                )
+            self.assertEqual(outside_tar.read_bytes(), b"orig")
+
+    def test_release_remap_order_and_ci_base_ref_env_hygiene(self) -> None:
+        release_doc = _load_yaml(RELEASE_WORKFLOW)
+        build_steps = release_doc["jobs"]["build"]["steps"]
+        build_run = next(
+            step["run"] for step in build_steps if step.get("name") == "Build deterministic release binary"
+        )
+        home_idx = build_run.find("--remap-path-prefix=${HOME}=/home_redacted")
+        cargo_idx = build_run.find("--remap-path-prefix=${CARGO_HOME_EFF}=/cargo")
+        rustup_idx = build_run.find("--remap-path-prefix=${RUSTUP_HOME_EFF}=/rustup")
+        ws_idx = build_run.find("--remap-path-prefix=${GITHUB_WORKSPACE}=/build")
+        self.assertGreaterEqual(home_idx, 0)
+        self.assertLess(home_idx, cargo_idx, "${HOME} remap must appear strictly first (last-match-wins)")
+        self.assertLess(home_idx, rustup_idx)
+        self.assertLess(home_idx, ws_idx)
+
+        ci_doc = _load_yaml(CI_WORKFLOW)
+        utc_step = next(
+            step
+            for step in ci_doc["jobs"]["lint-and-build"]["steps"]
+            if "UTC" in step.get("name", "")
+        )
+        self.assertEqual(utc_step.get("env", {}).get("BASE_REF"), "${{ github.base_ref }}")
+        self.assertNotIn("${{ github.base_ref }}", utc_step["run"])
+        self.assertIn("origin/${BASE_REF}..HEAD^2", utc_step["run"])
 
 
 if __name__ == "__main__":

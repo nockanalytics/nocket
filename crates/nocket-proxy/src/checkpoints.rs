@@ -20,10 +20,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use nocket_core::checkpoint::{
-    format_bignum_be_hex, verify_filter_header_against_checkpoint,
-    verify_headers_against_checkpoint, verify_pack_against_checkpoint, Checkpoint,
+    format_bignum_be_hex, verify_block_details_against_checkpoint,
+    verify_filter_batch_for_checkpoint, verify_filter_header_against_checkpoint,
+    verify_headers_against_checkpoint, verify_pack_against_checkpoint_at, Checkpoint,
     CheckpointAnchor, CheckpointBinding, CheckpointBindingKind, CheckpointError, CheckpointId,
-    CheckpointProof, FilterAnchor, Network, MAX_CHECKPOINT_BYTES,
+    CheckpointProof, FilterAnchor, FilterBatchBinding, Network, MAX_CHECKPOINT_BYTES,
 };
 use nocket_core::filter::{
     decode_filter_batch, BlockFilter, FilterError, FilterHeader, MAX_FILTER_BATCH_BYTES,
@@ -676,7 +677,18 @@ fn verify_pack_on_offline_kernel(
     kernel: KernelState,
     bytes: Vec<u8>,
 ) -> Result<(KernelState, u64, u64, Header), CheckpointCliError> {
+    let now_unix_secs =
+        crate::driver::wall_clock_unix_secs().map_err(CheckpointCliError::PackVerify)?;
     let request_id = RequestId(1);
+    let plan = kernel
+        .plan_pack_verification(request_id, bytes)
+        .map_err(|err| match err {
+            PackPlanError::Verify(v) => CheckpointCliError::PackVerify(v),
+            PackPlanError::Reducer(r) => CheckpointCliError::PackReducer(r),
+        })?;
+    plan.check_timestamps_not_in_future(now_unix_secs)
+        .map_err(CheckpointCliError::PackVerify)?;
+    let bytes = plan.into_bytes();
     let (next, cards) = reduce(kernel, Event::ProofPack { request_id, bytes });
     for card in cards {
         match card {
@@ -685,6 +697,7 @@ fn verify_pack_on_offline_kernel(
                 first_height,
                 last_height,
                 tip,
+                reorg_fork_height: _,
             } if cid == request_id => return Ok((next, first_height, last_height, tip)),
             Card::ProofPackRejected {
                 request_id: cid,
@@ -868,8 +881,11 @@ pub fn verify_checkpoint_from_plan(
     //    cross-check every overlapping filter height against PoW-verified headers (`SEC-01`).
     let mut pack_binding: Option<CheckpointBinding> = None;
     if let Some(pb) = pack_bytes {
-        let (headers, binding) = verify_pack_against_checkpoint(&pb, &loaded.checkpoint)
-            .map_err(CheckpointCliError::Checkpoint)?;
+        let now_unix_secs =
+            crate::driver::wall_clock_unix_secs().map_err(CheckpointCliError::PackVerify)?;
+        let (headers, binding) =
+            verify_pack_against_checkpoint_at(&pb, &loaded.checkpoint, now_unix_secs)
+                .map_err(CheckpointCliError::Checkpoint)?;
         if let Some(filters) = &verified_filters {
             let header_ids: BTreeMap<u64, Digest> =
                 headers.iter().map(|h| (h.height(), h.block_id())).collect();
@@ -923,8 +939,10 @@ pub fn verify_pack_from_plan(
                 .map_err(CheckpointCliError::CheckpointFileRead)?;
             let loaded =
                 decode_and_verify_checkpoint_bytes(&ckpt_bytes, pin.expected_checkpoint_id())?;
+            let now_unix_secs =
+                crate::driver::wall_clock_unix_secs().map_err(CheckpointCliError::PackVerify)?;
             let (headers, binding) =
-                verify_pack_against_checkpoint(&pack_bytes, &loaded.checkpoint)
+                verify_pack_against_checkpoint_at(&pack_bytes, &loaded.checkpoint, now_unix_secs)
                     .map_err(CheckpointCliError::Checkpoint)?;
             let tip = headers
                 .last()
@@ -1184,35 +1202,6 @@ pub fn verify_scan_batch_descriptors_against_checkpoint(
     Ok(())
 }
 
-fn verify_filter_block_id_at(
-    desc: &FilterBatchMeta,
-    filters: &[BlockFilter],
-    target_height: u64,
-    expected_block_id: Digest,
-) -> Result<(), CheckpointCliError> {
-    let idx = target_height
-        .checked_sub(desc.first_height())
-        .and_then(|d| usize::try_from(d).ok())
-        .ok_or(CheckpointCliError::Checkpoint(
-            CheckpointError::FilterBlockIdMismatch {
-                height: target_height,
-            },
-        ))?;
-    let filter = filters.get(idx).ok_or(CheckpointCliError::Checkpoint(
-        CheckpointError::FilterBlockIdMismatch {
-            height: target_height,
-        },
-    ))?;
-    if filter.block_id() != expected_block_id {
-        return Err(CheckpointCliError::Checkpoint(
-            CheckpointError::FilterBlockIdMismatch {
-                height: target_height,
-            },
-        ));
-    }
-    Ok(())
-}
-
 /// Verify a decoded filter batch against `checkpoint` during `nocket scan` (`TC-01`, `TC-06`,
 /// `SEC-03`). Returns `Ok(true)` iff this batch covered `anchor.height()`.
 pub fn verify_scan_batch_against_checkpoint(
@@ -1220,36 +1209,13 @@ pub fn verify_scan_batch_against_checkpoint(
     desc: &FilterBatchMeta,
     filters: &[BlockFilter],
 ) -> Result<bool, CheckpointCliError> {
-    let anchor = checkpoint.anchor();
-    let covers_anchor =
-        desc.first_height() <= anchor.height() && anchor.height() <= desc.last_height();
-
-    // Unconditionally check `anchor.height() - 1` against `anchor.parent()` for BOTH
-    // filter-anchored and header-only checkpoints whenever present in this batch.
-    if let Some(prev_h) = anchor.height().checked_sub(1) {
-        if desc.first_height() <= prev_h && prev_h <= desc.last_height() {
-            verify_filter_block_id_at(desc, filters, prev_h, anchor.parent())?;
-        }
-    }
-
-    if !covers_anchor {
-        return Ok(false);
-    }
-
-    if let Some(fa) = anchor.filter_anchor() {
-        let prev_opt = if desc.first_height() == fa.first_height() {
-            None
-        } else {
-            Some(desc.prev_filter_header())
-        };
-        let _end = verify_filter_header_against_checkpoint(checkpoint, prev_opt, filters)
+    let binding =
+        verify_filter_batch_for_checkpoint(checkpoint, Some(desc.prev_filter_header()), filters)
             .map_err(CheckpointCliError::Checkpoint)?;
-        return Ok(true);
-    }
-
-    // Header-only checkpoint (`filter_anchor == None`): verify `anchor.block_id()` at `anchor.height()`.
-    verify_filter_block_id_at(desc, filters, anchor.height(), anchor.block_id())?;
-    Ok(true)
+    Ok(matches!(
+        binding,
+        FilterBatchBinding::Included { .. } | FilterBatchBinding::HeaderOnlyIncluded
+    ))
 }
 
 /// Cross-check a quorum-verified RPC hit block against `checkpoint` across all 3 exact/adjacent
@@ -1259,33 +1225,12 @@ pub fn verify_hit_block_against_checkpoint(
     checkpoint: &Checkpoint,
     details: &BlockDetails,
 ) -> Result<(), CheckpointCliError> {
-    let anchor = checkpoint.anchor();
-    if details.height.checked_add(1) == Some(anchor.height()) {
-        if details.block_id != anchor.parent() {
-            return Err(CheckpointCliError::HitBlockCheckpointMismatch {
-                height: details.height,
-            });
+    verify_block_details_against_checkpoint(checkpoint, details).map_err(|err| match err {
+        CheckpointError::HitBlockMismatch { height } => {
+            CheckpointCliError::HitBlockCheckpointMismatch { height }
         }
-    } else if details.height == anchor.height() {
-        if details.block_id != anchor.block_id()
-            || details.parent != anchor.parent()
-            || details.timestamp != anchor.timestamp()
-            || details.epoch_counter != anchor.epoch_counter()
-            || &details.target != anchor.target()
-            || &details.accumulated_work != anchor.accumulated_work()
-        {
-            return Err(CheckpointCliError::HitBlockCheckpointMismatch {
-                height: details.height,
-            });
-        }
-    } else if anchor.height().checked_add(1) == Some(details.height)
-        && details.parent != anchor.block_id()
-    {
-        return Err(CheckpointCliError::HitBlockCheckpointMismatch {
-            height: details.height,
-        });
-    }
-    Ok(())
+        other => CheckpointCliError::Checkpoint(other),
+    })
 }
 
 #[cfg(test)]

@@ -19,6 +19,10 @@ pub mod reducer;
 pub mod rpc;
 mod wire;
 
+pub use nocket_pow::work::{
+    check_timestamp_not_in_future, BLOCKS_PER_EPOCH, MAX_FUTURE_TIMESTAMP_SECS,
+    URBIT_DA_UNIX_EPOCH_SECONDS,
+};
 pub use nocket_pow::{
     coinbase_v1_first_name, compute_coinbase_v1_root, compute_tx_ids_root, BigNum, Digest, Header,
     ProofKind, Target, VerifyError, Work, MAX_BASE58_LEN, MAX_COINBASE_ENTRIES, MAX_TXS_PER_BLOCK,

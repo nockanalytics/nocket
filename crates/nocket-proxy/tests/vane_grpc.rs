@@ -178,7 +178,7 @@ impl NockchainService for MockNode {
         let resp = pb_pub::WalletGetBalanceResponse {
             result: Some(pb_pub::wallet_get_balance_response::Result::Balance(
                 pb_v2::Balance {
-                    notes: vec![v1_balance_entry(20, 220, 250_000)],
+                    notes: vec![v1_balance_entry(10, 220, 250_000)],
                     height: Some(pb_v1::BlockHeight { value: 205_500 }),
                     block_id: Some(pb_hash(d(500))),
                     page: Some(pb_v1::PageResponse {
@@ -509,7 +509,7 @@ async fn state_responsive_paginated_balance_preserves_distinct_per_upstream_toke
     assert_eq!(
         bal.notes[1].name,
         NoteName {
-            first: d(20),
+            first: d(10),
             last: d(220),
         }
     );
